@@ -4,6 +4,7 @@ import { success, paginate } from '../utils/response';
 import { generateId, getCurrentTime } from '../utils/common';
 import { AppError } from '../middlewares/errorHandler';
 import { processRainfallAlert } from '../services/alertService';
+import { updateDeviceOnline } from '../services/deviceMonitor';
 
 export function reportRainfall(req: Request, res: Response, next: NextFunction) {
   try {
@@ -36,11 +37,7 @@ export function reportRainfall(req: Request, res: Response, next: NextFunction) 
       reportTime, device_code || null
     ]);
 
-    run(`
-      UPDATE monitoring_points 
-      SET device_status = 'online', last_report_time = ?
-      WHERE id = ?
-    `, [reportTime, point_id]);
+    updateDeviceOnline(point_id);
 
     if (rainfall_1h !== undefined && rainfall_1h !== null) {
       processRainfallAlert(point_id, rainfall_1h);

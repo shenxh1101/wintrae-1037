@@ -7,6 +7,7 @@ import apiLogger from './middlewares/apiLogger';
 import errorHandler, { notFoundHandler } from './middlewares/errorHandler';
 import routes from './routes';
 import { success } from './utils/response';
+import { startDeviceMonitor, stopDeviceMonitor } from './services/deviceMonitor';
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -30,21 +31,23 @@ async function startServer() {
   app.get('/', (_req, res) => {
     return success(res, {
       name: '智慧水利后端服务',
-      version: '1.0.0',
+      version: '1.1.0',
       description: '河道、水库、泵站业务系统统一接入水情与预警能力平台',
+      features: ['设备离线自动告警', '告警处理时间线', '分组值班看板', '智能报告摘要'],
       apis: {
         '监测点管理': '/api/monitoring-points',
         '水位上报': '/api/water-level/report',
         '雨量接收': '/api/rainfall/report',
         '闸门状态同步': '/api/gates/sync',
         '告警管理': '/api/alerts',
+        '告警进展反馈': '/api/alerts/:id/progress',
         '巡查记录': '/api/inspections',
         '业务看板': '/api/business/duty-board',
         '实时概览': '/api/business/realtime-overview',
         '调度建议': '/api/business/scheduling-suggestions',
         '短信生成': '/api/business/sms/generate',
-        '日报': '/api/business/reports/daily',
-        '月报': '/api/business/reports/monthly',
+        '日报(含摘要)': '/api/business/reports/daily',
+        '月报(含摘要)': '/api/business/reports/monthly',
         '接口日志': '/api/business/api-logs'
       }
     }, '智慧水利后端服务运行中');
@@ -58,6 +61,18 @@ async function startServer() {
 
   app.use(notFoundHandler);
   app.use(errorHandler);
+
+  startDeviceMonitor();
+
+  process.on('SIGINT', () => {
+    stopDeviceMonitor();
+    process.exit(0);
+  });
+
+  process.on('SIGTERM', () => {
+    stopDeviceMonitor();
+    process.exit(0);
+  });
 
   app.listen(PORT, () => {
     console.log(`\n========================================`);

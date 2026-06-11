@@ -4,6 +4,7 @@ import { success, paginate } from '../utils/response';
 import { generateId, getCurrentTime } from '../utils/common';
 import { AppError } from '../middlewares/errorHandler';
 import { processWaterLevelAlert } from '../services/alertService';
+import { updateDeviceOnline } from '../services/deviceMonitor';
 
 export function reportWaterLevel(req: Request, res: Response, next: NextFunction) {
   try {
@@ -27,11 +28,7 @@ export function reportWaterLevel(req: Request, res: Response, next: NextFunction
       VALUES (?, ?, ?, ?, ?, ?)
     `, [id, point_id, water_level, flow_rate || null, reportTime, device_code || null]);
 
-    run(`
-      UPDATE monitoring_points 
-      SET device_status = 'online', last_report_time = ?
-      WHERE id = ?
-    `, [reportTime, point_id]);
+    updateDeviceOnline(point_id);
 
     processWaterLevelAlert(point_id, water_level);
 

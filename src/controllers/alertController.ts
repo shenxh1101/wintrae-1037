@@ -86,7 +86,159 @@ export function getAlert(req: Request, res: Response, next: NextFunction) {
       ORDER BY created_at ASC
     `, [id]);
 
-    return success(res, { ...alert, operations });
+    const timeline = buildAlertTimeline(alert, operations);
+
+    return success(res, { ...alert, operations, timeline });
+  } catch (err) {
+    next(err);
+  }
+}
+
+function buildAlertTimeline(alert: any, operations: any[]): any[] {
+  const timeline: any[] = [];
+
+  timeline.push({
+    time: alert.created_at,
+    type: 'create',
+    title: '告警生成',
+    description: alert.content,
+    operator: 'system',
+    icon: 'alert'
+  });
+
+  if (alert.confirmed_at) {
+    timeline.push({
+      time: alert.confirmed_at,
+      type: 'confirm',
+      title: '告警确认',
+      description: `${alert.confirmed_by} 已确认此告警`,
+      operator: alert.confirmed_by,
+      icon: 'check'
+    });
+  }
+
+  if (alert.assigned_at) {
+    timeline.push({
+      time: alert.assigned_at,
+      type: 'assign',
+      title: '告警转派',
+      description: `转派给 ${alert.assigned_to} 处理`,
+      operator: alert.confirmed_by,
+      icon: 'user'
+    });
+  }
+
+  for (const op of operations) {
+    if (op.operation_type === 'progress') {
+      timeline.push({
+        time: op.created_at,
+        type: 'progress',
+        title: '处理进展',
+        description: op.remark,
+        operator: op.operator,
+        icon: 'progress'
+      });
+    } else if (op.operation_type === 'feedback') {
+      timeline.push({
+        time: op.created_at,
+        type: 'feedback',
+        title: '现场反馈',
+        description: op.remark,
+        operator: op.operator,
+        icon: 'location'
+      });
+    } else if (op.operation_type === 'auto_recover') {
+      timeline.push({
+        time: op.created_at,
+        type: 'auto_recover',
+        title: '自动恢复',
+        description: op.remark,
+        operator: op.operator,
+        icon: 'refresh'
+      });
+    }
+  }
+
+  if (alert.closed_at) {
+    timeline.push({
+      time: alert.closed_at,
+      type: 'close',
+      title: '告警关闭',
+      description: alert.close_reason || '告警已处理完毕',
+      operator: alert.closed_by,
+      icon: 'close'
+    });
+  }
+
+  return timeline.sort((a, b) => new Date(a.time).getTime() - new Date(b.time).getTime());
+}
+
+export function addProgress(req: Request, res: Response, next: NextFunction) {
+  try {
+    const { id } = req.params;
+    const { operator, remark, progress_type } = req.body;
+
+    if (!operator || !remark) {
+      throw new AppError('操作人和处理进展内容不能为空', 400);
+    }
+
+    const alert = get('SELECT * FROM alerts WHERE id = ?', [id]);
+    if (!alert) {
+      throw new AppError('告警不存在', 404, 404);
+    }
+
+    if (alert.status === 'closed') {
+      throw new AppError('告警已关闭，无法添加处理进展', 400);
+    }
+
+    const opType = progress_type === 'feedback' ? 'feedback' : 'progress';
+    const opId = generateId();
+    run(`
+      INSERT INTO alert_operations (id, alert_id, operation_type, operator, remark)
+      VALUES (?, ?, ?, ?, ?)
+    `, [opId, id, opType, operator, remark]);
+
+    const operations = all(`
+      SELECT * FROM alert_operations 
+      WHERE alert_id = ? 
+      ORDER BY created_at ASC
+    `, [id]);
+
+    const updatedAlert = get<any>(`
+      SELECT a.*, mp.name as point_name, mp.code as point_code, mp.type as point_type
+      FROM alerts a
+      JOIN monitoring_points mp ON a.point_id = mp.id
+      WHERE a.id = ?
+    `, [id]);
+
+    const timeline = buildAlertTimeline(updatedAlert, operations);
+
+    return success(res, { 
+      ...updatedAlert, 
+      operations, 
+      timeline 
+    }, opType === 'feedback' ? '现场反馈已添加' : '处理进展已添加');
+  } catch (err) {
+    next(err);
+  }
+}
+
+export function getAlertOperations(req: Request, res: Response, next: NextFunction) {
+  try {
+    const { id } = req.params;
+
+    const alert = get('SELECT id FROM alerts WHERE id = ?', [id]);
+    if (!alert) {
+      throw new AppError('告警不存在', 404, 404);
+    }
+
+    const operations = all(`
+      SELECT * FROM alert_operations 
+      WHERE alert_id = ? 
+      ORDER BY created_at DESC
+    `, [id]);
+
+    return success(res, operations);
   } catch (err) {
     next(err);
   }

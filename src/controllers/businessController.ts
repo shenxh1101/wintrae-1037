@@ -43,8 +43,102 @@ export function getDutyBoard(req: Request, res: Response, next: NextFunction) {
       WHERE DATE(report_time) = ?
     `, [targetDate]) || {};
 
-    const todayAlerts = all<any>(`
-      SELECT a.*, mp.name as point_name, mp.code as point_code
+    const highWaterPoints = all<any>(`
+      SELECT mp.id, mp.name, mp.code, mp.type, mp.warning_water_level, 
+             mp.critical_water_level, wlr.water_level, wlr.report_time,
+             CASE 
+               WHEN wlr.water_level >= mp.critical_water_level THEN 'critical'
+               WHEN wlr.water_level >= mp.warning_water_level THEN 'warning'
+               ELSE 'normal'
+             END as level
+      FROM monitoring_points mp
+      JOIN (
+        SELECT point_id, water_level, report_time,
+               ROW_NUMBER() OVER (PARTITION BY point_id ORDER BY report_time DESC) as rn
+        FROM water_level_records
+      ) wlr ON mp.id = wlr.point_id AND wlr.rn = 1
+      WHERE mp.status = 'active' AND wlr.water_level >= mp.warning_water_level
+      ORDER BY wlr.water_level DESC
+    `);
+
+    const heavyRainPoints = all<any>(`
+      SELECT mp.id, mp.name, mp.code, mp.type, mp.warning_rainfall,
+             rr.rainfall_1h, rr.rainfall_24h, rr.report_time,
+             CASE
+               WHEN rr.rainfall_1h >= mp.warning_rainfall * 2 THEN 'critical'
+               WHEN rr.rainfall_1h >= mp.warning_rainfall THEN 'warning'
+               ELSE 'normal'
+             END as level
+      FROM monitoring_points mp
+      JOIN (
+        SELECT point_id, rainfall_1h, rainfall_24h, report_time,
+               ROW_NUMBER() OVER (PARTITION BY point_id ORDER BY report_time DESC) as rn
+        FROM rainfall_records
+      ) rr ON mp.id = rr.point_id AND rr.rn = 1
+      WHERE mp.status = 'active' AND rr.rainfall_1h >= mp.warning_rainfall
+      ORDER BY rr.rainfall_1h DESC
+    `);
+
+    const offlinePoints = all<any>(`
+      SELECT id, name, code, type, last_report_time,
+             ROUND((JULIANDAY('now', 'localtime') - JULIANDAY(last_report_time)) * 1440) as offline_minutes
+      FROM monitoring_points
+      WHERE status = 'active' AND device_status = 'offline'
+      ORDER BY last_report_time ASC
+    `);
+
+    const pendingAlerts = all<any>(`
+      SELECT a.id, a.point_id, a.alert_type, a.alert_level, a.title, a.content,
+             a.value, a.threshold, a.status, a.report_time, a.created_at,
+             mp.name as point_name, mp.code as point_code, mp.type as point_type
+      FROM alerts a
+      JOIN monitoring_points mp ON a.point_id = mp.id
+      WHERE a.status IN ('pending', 'confirmed', 'assigned')
+      ORDER BY 
+        CASE a.alert_level WHEN 'critical' THEN 1 WHEN 'warning' THEN 2 ELSE 3 END,
+        a.created_at DESC
+    `);
+
+    const typeLabels: Record<string, string> = {
+      river: '河道',
+      reservoir: '水库',
+      pumping_station: '泵站'
+    };
+
+    const groupedByType = ['river', 'reservoir', 'pumping_station'].map(type => {
+      const typePoints = {
+        type,
+        type_name: typeLabels[type],
+        high_water: highWaterPoints.filter((p: any) => p.type === type),
+        heavy_rain: heavyRainPoints.filter((p: any) => p.type === type),
+        offline: offlinePoints.filter((p: any) => p.type === type),
+        pending_alerts: pendingAlerts.filter((a: any) => a.point_type === type)
+      };
+      return {
+        ...typePoints,
+        summary: {
+          high_water_count: typePoints.high_water.length,
+          heavy_rain_count: typePoints.heavy_rain.length,
+          offline_count: typePoints.offline.length,
+          pending_alert_count: typePoints.pending_alerts.length,
+          critical_count: typePoints.pending_alerts.filter((a: any) => a.alert_level === 'critical').length
+        }
+      };
+    });
+
+    const overallSummary = {
+      high_water_count: highWaterPoints.length,
+      heavy_rain_count: heavyRainPoints.length,
+      offline_count: offlinePoints.length,
+      pending_alert_count: pendingAlerts.length,
+      critical_count: pendingAlerts.filter((a: any) => a.alert_level === 'critical').length,
+      has_urgent: highWaterPoints.some((p: any) => p.level === 'critical') ||
+                  heavyRainPoints.some((p: any) => p.level === 'critical') ||
+                  pendingAlerts.some((a: any) => a.alert_level === 'critical')
+    };
+
+    const recentAlerts = all<any>(`
+      SELECT a.*, mp.name as point_name, mp.code as point_code, mp.type as point_type
       FROM alerts a
       JOIN monitoring_points mp ON a.point_id = mp.id
       WHERE DATE(a.report_time) = ?
@@ -58,26 +152,18 @@ export function getDutyBoard(req: Request, res: Response, next: NextFunction) {
       LIMIT 10
     `, [targetDate]);
 
-    const overWarningPoints = all<any>(`
-      SELECT mp.id, mp.name, mp.code, mp.type, mp.warning_water_level, 
-             mp.critical_water_level, wlr.water_level, wlr.report_time
-      FROM monitoring_points mp
-      JOIN (
-        SELECT point_id, water_level, report_time,
-               ROW_NUMBER() OVER (PARTITION BY point_id ORDER BY report_time DESC) as rn
-        FROM water_level_records
-      ) wlr ON mp.id = wlr.point_id AND wlr.rn = 1
-      WHERE mp.status = 'active' AND wlr.water_level >= mp.warning_water_level
-      ORDER BY wlr.water_level DESC
-    `);
-
     return success(res, {
       date: targetDate,
       duty_list: dutyList,
       point_stats: pointStats,
       alert_stats: alertStats,
-      recent_alerts: todayAlerts,
-      over_warning_points: overWarningPoints
+      overall_summary: overallSummary,
+      grouped_by_type: groupedByType,
+      high_water_points: highWaterPoints,
+      heavy_rain_points: heavyRainPoints,
+      offline_points: offlinePoints,
+      pending_alerts: pendingAlerts,
+      recent_alerts: recentAlerts
     });
   } catch (err) {
     next(err);
@@ -265,6 +351,12 @@ export function generateSmsContent(req: Request, res: Response, next: NextFuncti
   try {
     const { alert_id, template_type = 'alert' } = req.body;
 
+    const alertTypeLabels: Record<string, string> = {
+      water_level: '水位超限',
+      rainfall: '雨量突增',
+      device_offline: '设备离线'
+    };
+
     if (!alert_id) {
       const alerts = all<any>(`
         SELECT a.*, mp.name as point_name
@@ -277,9 +369,17 @@ export function generateSmsContent(req: Request, res: Response, next: NextFuncti
 
       const smsList: any[] = [];
       for (const alert of alerts) {
+        let smsContent = '';
+        if (alert.alert_type === 'device_offline') {
+          smsContent = `【设备告警】${alert.point_name}监测设备已离线超过30分钟，最后上报时间：${alert.report_time}。请尽快安排运维人员检查设备连接状态，确保监测数据正常传输。`;
+        } else {
+          smsContent = `【水利预警】${alert.title}。${alert.content}请及时处理。`;
+        }
         smsList.push({
           alert_id: alert.id,
-          sms_content: `【水利预警】${alert.title}。${alert.content}请及时处理。`,
+          alert_type: alert.alert_type,
+          alert_type_label: alertTypeLabels[alert.alert_type] || alert.alert_type,
+          sms_content: smsContent,
           phone_numbers: []
         });
       }
@@ -287,7 +387,7 @@ export function generateSmsContent(req: Request, res: Response, next: NextFuncti
     }
 
     const alert = get<any>(`
-      SELECT a.*, mp.name as point_name, mp.code as point_code
+      SELECT a.*, mp.name as point_name, mp.code as point_code, mp.location
       FROM alerts a
       JOIN monitoring_points mp ON a.point_id = mp.id
       WHERE a.id = ?
@@ -298,19 +398,53 @@ export function generateSmsContent(req: Request, res: Response, next: NextFuncti
     }
 
     let smsContent = '';
-    if (template_type === 'alert') {
-      smsContent = `【水利预警】${alert.title}。${alert.content}请及时处理。`;
-    } else if (template_type === 'duty') {
-      smsContent = `【防汛值班】提醒：今日值班人员请注意，${alert.point_name}发生${alert.title}，请关注。`;
-    } else if (template_type === 'summary') {
-      smsContent = `【水情简报】${alert.point_name}${alert.alert_type === 'water_level' ? '水位' : '雨量'}异常，当前值${alert.value}，请关注。`;
+    let suggestion = '';
+
+    if (alert.alert_type === 'device_offline') {
+      if (template_type === 'alert') {
+        smsContent = `【设备告警】${alert.point_name}监测设备已离线，请立即处理。设备位置：${alert.location || '未设置'}，最后上报时间：${alert.report_time}，离线时长已超过30分钟。请安排运维人员前往检查设备供电、网络连接及传感器状态。`;
+        suggestion = '建议发送给运维组长、设备管理员及现场值班人员';
+      } else if (template_type === 'duty') {
+        smsContent = `【防汛值班】${alert.point_name}监测设备离线告警，最后上报：${alert.report_time}。请值班人员关注并协调处理。`;
+        suggestion = '建议发送给当日值班领导和值班人员';
+      } else if (template_type === 'summary') {
+        smsContent = `【设备简报】${alert.point_name}(${alert.point_code})监测设备离线，已超过30分钟未上报数据，请及时处理恢复。`;
+        suggestion = '建议发送给运维团队负责人';
+      } else if (template_type === 'recovery') {
+        smsContent = `【设备恢复】${alert.point_name}监测设备已恢复正常上报，设备离线告警已自动解除。`;
+        suggestion = '建议发送给之前收到告警通知的相关人员';
+      }
+    } else if (alert.alert_type === 'water_level') {
+      if (template_type === 'alert') {
+        smsContent = `【水位预警】${alert.title}。当前水位${alert.value}米，${alert.alert_level === 'critical' ? '已超保证水位' : '已超警戒水位'}${alert.threshold}米。${alert.location ? '位置：' + alert.location + '。' : ''}请立即组织巡查，做好防汛应急准备。`;
+        suggestion = '建议发送给值班领导、现场负责人及防汛应急队伍';
+      } else if (template_type === 'duty') {
+        smsContent = `【防汛值班】提醒：${alert.point_name}发生水位超限告警，当前${alert.value}米，请值班人员密切关注水情变化。`;
+        suggestion = '建议发送给当日值班人员';
+      } else if (template_type === 'summary') {
+        smsContent = `【水情简报】${alert.point_name}水位${alert.value}米，超${alert.alert_level === 'critical' ? '保证' : '警戒'}水位，请注意防范。`;
+        suggestion = '建议发送给相关领导参考';
+      }
+    } else if (alert.alert_type === 'rainfall') {
+      if (template_type === 'alert') {
+        smsContent = `【雨量预警】${alert.title}。${alert.point_name}1小时降雨量${alert.value}毫米，已超过阈值${alert.threshold}毫米。${alert.location ? '位置：' + alert.location + '。' : ''}请警惕山洪、滑坡等次生灾害，加强巡查预警。`;
+        suggestion = '建议发送给值班领导、地质灾害防控人员及下游受影响区域负责人';
+      } else if (template_type === 'duty') {
+        smsContent = `【防汛值班】${alert.point_name}出现强降雨，1小时雨量${alert.value}毫米，请值班人员关注雨情并做好预警准备。`;
+        suggestion = '建议发送给当日值班人员';
+      } else if (template_type === 'summary') {
+        smsContent = `【雨情简报】${alert.point_name}1小时降雨${alert.value}毫米，超警戒阈值，请加强巡查防范。`;
+        suggestion = '建议发送给相关领导参考';
+      }
     }
 
     return success(res, {
       alert_id,
+      alert_type: alert.alert_type,
+      alert_type_label: alertTypeLabels[alert.alert_type] || alert.alert_type,
       template_type,
       sms_content: smsContent,
-      suggestion: '建议发送给值班领导、现场负责人及相关运维人员'
+      suggestion
     });
   } catch (err) {
     next(err);
@@ -327,6 +461,10 @@ export function getDailyReport(req: Request, res: Response, next: NextFunction) 
     const points = all('SELECT * FROM monitoring_points WHERE status = ?', ['active']);
 
     const pointReports: any[] = [];
+    let totalRainfall = 0;
+    const overWarningPoints: any[] = [];
+    const overCriticalPoints: any[] = [];
+
     for (const point of points as any[]) {
       const waterStats = get<any>(`
         SELECT 
@@ -347,6 +485,26 @@ export function getDailyReport(req: Request, res: Response, next: NextFunction) 
         WHERE point_id = ? AND report_time BETWEEN ? AND ?
       `, [point.id, startOfDay, endOfDay]) || {};
 
+      if (rainStats.total_rainfall) {
+        totalRainfall += rainStats.total_rainfall;
+      }
+
+      if (waterStats.max_level >= point.critical_water_level) {
+        overCriticalPoints.push({
+          name: point.name,
+          max_level: waterStats.max_level,
+          threshold: point.critical_water_level,
+          type: point.type
+        });
+      } else if (waterStats.max_level >= point.warning_water_level) {
+        overWarningPoints.push({
+          name: point.name,
+          max_level: waterStats.max_level,
+          threshold: point.warning_water_level,
+          type: point.type
+        });
+      }
+
       pointReports.push({
         point_id: point.id,
         point_name: point.name,
@@ -364,7 +522,9 @@ export function getDailyReport(req: Request, res: Response, next: NextFunction) 
         SUM(CASE WHEN alert_level = 'warning' THEN 1 ELSE 0 END) as warning_count,
         SUM(CASE WHEN alert_type = 'water_level' THEN 1 ELSE 0 END) as water_level_alerts,
         SUM(CASE WHEN alert_type = 'rainfall' THEN 1 ELSE 0 END) as rainfall_alerts,
-        SUM(CASE WHEN alert_type = 'device_offline' THEN 1 ELSE 0 END) as device_alerts
+        SUM(CASE WHEN alert_type = 'device_offline' THEN 1 ELSE 0 END) as device_alerts,
+        SUM(CASE WHEN status = 'closed' THEN 1 ELSE 0 END) as closed_alerts,
+        SUM(CASE WHEN status IN ('pending', 'confirmed', 'assigned') THEN 1 ELSE 0 END) as open_alerts
       FROM alerts
       WHERE report_time BETWEEN ? AND ?
     `, [startOfDay, endOfDay]) || {};
@@ -374,11 +534,78 @@ export function getDailyReport(req: Request, res: Response, next: NextFunction) 
       WHERE inspection_time BETWEEN ? AND ?
     `, [startOfDay, endOfDay]) || {};
 
+    const offlinePoints = all<any>(`
+      SELECT name, type, last_report_time
+      FROM monitoring_points
+      WHERE status = 'active' AND device_status = 'offline'
+    `);
+
+    const typeLabels: Record<string, string> = {
+      river: '河道',
+      reservoir: '水库',
+      pumping_station: '泵站'
+    };
+
+    const summaryParts: string[] = [];
+
+    summaryParts.push(`【${targetDate} 水情日报摘要】`);
+
+    const overWarningCount = overWarningPoints.length + overCriticalPoints.length;
+    if (overWarningCount > 0) {
+      const criticalNames = overCriticalPoints.map(p => `${p.name}(${typeLabels[p.type]})`).join('、');
+      const warningNames = overWarningPoints.map(p => `${p.name}(${typeLabels[p.type]})`).join('、');
+      let waterText = `超警站点共${overWarningCount}个`;
+      if (overCriticalPoints.length > 0) {
+        waterText += `，其中超保证水位${overCriticalPoints.length}个(${criticalNames})`;
+      }
+      if (overWarningPoints.length > 0) {
+        waterText += `，超警戒水位${overWarningPoints.length}个(${warningNames})`;
+      }
+      summaryParts.push(waterText);
+    } else {
+      summaryParts.push(`今日所有监测点水位均在警戒线以下，水情平稳`);
+    }
+
+    summaryParts.push(`累计降雨${totalRainfall.toFixed(1)}毫米`);
+
+    if (alertStats.total > 0) {
+      let alertText = `今日共产生告警${alertStats.total}条`;
+      if (alertStats.critical_count > 0) alertText += `，其中紧急告警${alertStats.critical_count}条`;
+      if (alertStats.warning_count > 0) alertText += `，预警${alertStats.warning_count}条`;
+      if (alertStats.device_alerts > 0) alertText += `，设备离线告警${alertStats.device_alerts}条`;
+      alertText += `；已处理${alertStats.closed_alerts || 0}条，待闭环${alertStats.open_alerts || 0}条`;
+      summaryParts.push(alertText);
+    } else {
+      summaryParts.push(`今日无告警产生`);
+    }
+
+    if (offlinePoints.length > 0) {
+      const offlineNames = offlinePoints.map(p => `${p.name}(${typeLabels[p.type]})`).join('、');
+      summaryParts.push(`离线设备${offlinePoints.length}个：${offlineNames}，请尽快安排检查维护`);
+    }
+
+    summaryParts.push(`今日完成人工巡查${inspectionCount.cnt || 0}次`);
+
+    const pendingAlerts = alertStats.open_alerts || 0;
+    if (pendingAlerts > 0 || offlinePoints.length > 0) {
+      summaryParts.push(`⚠️ 未闭环事项：待处理告警${pendingAlerts}条，离线设备${offlinePoints.length}个，请值班人员跟进处理`);
+    } else {
+      summaryParts.push(`✅ 今日所有事项均已闭环，运行正常`);
+    }
+
+    const summary = summaryParts.join('。');
+
     return success(res, {
       date: targetDate,
+      summary: summary,
+      summary_parts: summaryParts,
       point_reports: pointReports,
       alert_statistics: alertStats,
-      inspection_count: inspectionCount.cnt || 0
+      inspection_count: inspectionCount.cnt || 0,
+      over_warning_points: overWarningPoints,
+      over_critical_points: overCriticalPoints,
+      total_rainfall: Number(totalRainfall.toFixed(1)),
+      offline_points: offlinePoints
     });
   } catch (err) {
     next(err);
@@ -414,7 +641,10 @@ export function getMonthlyReport(req: Request, res: Response, next: NextFunction
         DATE(report_time) as date,
         COUNT(*) as total,
         SUM(CASE WHEN alert_level = 'critical' THEN 1 ELSE 0 END) as critical_count,
-        SUM(CASE WHEN alert_level = 'warning' THEN 1 ELSE 0 END) as warning_count
+        SUM(CASE WHEN alert_level = 'warning' THEN 1 ELSE 0 END) as warning_count,
+        SUM(CASE WHEN alert_type = 'water_level' THEN 1 ELSE 0 END) as water_alerts,
+        SUM(CASE WHEN alert_type = 'rainfall' THEN 1 ELSE 0 END) as rain_alerts,
+        SUM(CASE WHEN alert_type = 'device_offline' THEN 1 ELSE 0 END) as device_alerts
       FROM alerts
       WHERE report_time BETWEEN ? AND ?
       GROUP BY DATE(report_time)
@@ -428,7 +658,11 @@ export function getMonthlyReport(req: Request, res: Response, next: NextFunction
         COUNT(*) as total_alerts,
         SUM(CASE WHEN alert_level = 'critical' THEN 1 ELSE 0 END) as critical_alerts,
         SUM(CASE WHEN alert_level = 'warning' THEN 1 ELSE 0 END) as warning_alerts,
-        SUM(CASE WHEN status = 'closed' THEN 1 ELSE 0 END) as closed_alerts
+        SUM(CASE WHEN status = 'closed' THEN 1 ELSE 0 END) as closed_alerts,
+        SUM(CASE WHEN status IN ('pending', 'confirmed', 'assigned') THEN 1 ELSE 0 END) as open_alerts,
+        SUM(CASE WHEN alert_type = 'water_level' THEN 1 ELSE 0 END) as water_level_alerts,
+        SUM(CASE WHEN alert_type = 'rainfall' THEN 1 ELSE 0 END) as rainfall_alerts,
+        SUM(CASE WHEN alert_type = 'device_offline' THEN 1 ELSE 0 END) as device_alerts
       FROM alerts
       WHERE report_time BETWEEN ? AND ?
     `, [startDate, endDate]) || {};
@@ -440,16 +674,130 @@ export function getMonthlyReport(req: Request, res: Response, next: NextFunction
       WHERE inspection_time BETWEEN ? AND ?
     `, [startDate, endDate]) || {};
 
+    const rainSummary = get<any>(`
+      SELECT 
+        SUM(rainfall) as total_rainfall,
+        MAX(rainfall_24h) as max_daily_rainfall,
+        AVG(rainfall_24h) as avg_daily_rainfall
+      FROM rainfall_records
+      WHERE report_time BETWEEN ? AND ?
+    `, [startDate, endDate]) || {};
+
+    const waterSummary = all<any>(`
+      SELECT mp.id, mp.name, mp.type, mp.warning_water_level, mp.critical_water_level,
+             MAX(wlr.water_level) as max_level
+      FROM monitoring_points mp
+      JOIN water_level_records wlr ON mp.id = wlr.point_id
+      WHERE wlr.report_time BETWEEN ? AND ? AND mp.status = 'active'
+      GROUP BY mp.id, mp.name, mp.type, mp.warning_water_level, mp.critical_water_level
+    `, [startDate, endDate]);
+
+    const typeLabels: Record<string, string> = {
+      river: '河道',
+      reservoir: '水库',
+      pumping_station: '泵站'
+    };
+
+    const overWarningPointsMonth: any[] = [];
+    const overCriticalPointsMonth: any[] = [];
+
+    for (const ws of waterSummary) {
+      if (ws.max_level >= ws.critical_water_level) {
+        overCriticalPointsMonth.push({
+          name: ws.name,
+          type: ws.type,
+          max_level: ws.max_level,
+          threshold: ws.critical_water_level
+        });
+      } else if (ws.max_level >= ws.warning_water_level) {
+        overWarningPointsMonth.push({
+          name: ws.name,
+          type: ws.type,
+          max_level: ws.max_level,
+          threshold: ws.warning_water_level
+        });
+      }
+    }
+
+    const offlinePoints = all<any>(`
+      SELECT name, type, last_report_time
+      FROM monitoring_points
+      WHERE status = 'active' AND device_status = 'offline'
+    `);
+
+    const summaryParts: string[] = [];
+    const monthName = `${targetYear}年${targetMonth}月`;
+
+    summaryParts.push(`【${monthName} 水情月报摘要】`);
+
+    const overWarningCount = overWarningPointsMonth.length + overCriticalPointsMonth.length;
+    if (overWarningCount > 0) {
+      const criticalNames = overCriticalPointsMonth.map(p => `${p.name}(${typeLabels[p.type]})`).join('、');
+      const warningNames = overWarningPointsMonth.map(p => `${p.name}(${typeLabels[p.type]})`).join('、');
+      let waterText = `本月超警站点共${overWarningCount}个`;
+      if (overCriticalPointsMonth.length > 0) {
+        waterText += `，其中超保证水位${overCriticalPointsMonth.length}个(${criticalNames})`;
+      }
+      if (overWarningPointsMonth.length > 0) {
+        waterText += `，超警戒水位${overWarningPointsMonth.length}个(${warningNames})`;
+      }
+      summaryParts.push(waterText);
+    } else {
+      summaryParts.push(`本月所有监测点水位均在警戒线以下，水情总体平稳`);
+    }
+
+    if (rainSummary.total_rainfall) {
+      summaryParts.push(`本月累计降雨${Number(rainSummary.total_rainfall).toFixed(1)}毫米，最大日降雨${Number(rainSummary.max_daily_rainfall || 0).toFixed(1)}毫米`);
+    }
+
+    if (monthSummary.total_alerts > 0) {
+      let alertText = `本月共产生告警${monthSummary.total_alerts}条`;
+      if (monthSummary.critical_alerts > 0) alertText += `，其中紧急告警${monthSummary.critical_alerts}条`;
+      if (monthSummary.warning_alerts > 0) alertText += `，预警${monthSummary.warning_alerts}条`;
+      if (monthSummary.water_level_alerts > 0) alertText += `，水位告警${monthSummary.water_level_alerts}条`;
+      if (monthSummary.rainfall_alerts > 0) alertText += `，雨量告警${monthSummary.rainfall_alerts}条`;
+      if (monthSummary.device_alerts > 0) alertText += `，设备离线告警${monthSummary.device_alerts}条`;
+      alertText += `；已闭环${monthSummary.closed_alerts || 0}条，待闭环${monthSummary.open_alerts || 0}条`;
+      summaryParts.push(alertText);
+    } else {
+      summaryParts.push(`本月无告警产生，运行良好`);
+    }
+
+    summaryParts.push(`本月完成人工巡查${inspectionSummary.total_inspections || 0}次，覆盖${inspectionSummary.inspected_points || 0}个站点`);
+
+    const pendingAlerts = monthSummary.open_alerts || 0;
+    if (pendingAlerts > 0 || offlinePoints.length > 0) {
+      let pendingText = `⚠️ 未闭环事项：`;
+      if (pendingAlerts > 0) pendingText += `待处理告警${pendingAlerts}条`;
+      if (offlinePoints.length > 0) {
+        const offlineNames = offlinePoints.map(p => p.name).join('、');
+        pendingText += `${pendingAlerts > 0 ? '，' : ''}离线设备${offlinePoints.length}个(${offlineNames})`;
+      }
+      pendingText += `，请相关人员跟进处理`;
+      summaryParts.push(pendingText);
+    } else {
+      summaryParts.push(`✅ 本月所有事项均已闭环，系统运行正常`);
+    }
+
+    const summary = summaryParts.join('。');
+
     return success(res, {
       year: targetYear,
       month: targetMonth,
+      month_name: monthName,
       start_date: startDate,
       end_date: endDate,
+      summary: summary,
+      summary_parts: summaryParts,
       points,
       daily_water_stats: dailyWaterStats,
       daily_alert_stats: alertStats,
       month_summary: monthSummary,
-      inspection_summary: inspectionSummary
+      inspection_summary: inspectionSummary,
+      rainfall_summary: rainSummary,
+      over_warning_points: overWarningPointsMonth,
+      over_critical_points: overCriticalPointsMonth,
+      offline_points: offlinePoints
     });
   } catch (err) {
     next(err);
