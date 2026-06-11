@@ -3,6 +3,7 @@ import { get, all, run } from '../database/connection';
 import { success, paginate } from '../utils/response';
 import { generateId, getCurrentTime } from '../utils/common';
 import { AppError } from '../middlewares/errorHandler';
+import dayjs from 'dayjs';
 
 export function getAlerts(req: Request, res: Response, next: NextFunction) {
   try {
@@ -70,7 +71,8 @@ export function getAlert(req: Request, res: Response, next: NextFunction) {
     
     const alert = get<any>(`
       SELECT a.*, mp.name as point_name, mp.code as point_code, mp.type as point_type,
-             mp.location, mp.warning_water_level, mp.critical_water_level
+             mp.location, mp.warning_water_level, mp.critical_water_level,
+             mp.district, mp.responsibility_area, mp.person_in_charge, mp.contact_phone
       FROM alerts a
       JOIN monitoring_points mp ON a.point_id = mp.id
       WHERE a.id = ?
@@ -88,7 +90,22 @@ export function getAlert(req: Request, res: Response, next: NextFunction) {
 
     const timeline = buildAlertTimeline(alert, operations);
 
-    return success(res, { ...alert, operations, timeline });
+    let workOrder: any = null;
+    if (alert.work_order_id) {
+      workOrder = get<any>(`
+        SELECT wo.*, mp.name as point_name, mp.person_in_charge
+        FROM work_orders wo JOIN monitoring_points mp ON wo.point_id = mp.id
+        WHERE wo.id = ?
+      `, [alert.work_order_id]);
+      if (workOrder) {
+        workOrder.operations = all<any>(
+          'SELECT * FROM work_order_operations WHERE work_order_id = ? ORDER BY created_at',
+          [workOrder.id]
+        );
+      }
+    }
+
+    return success(res, { ...alert, operations, timeline, work_order: workOrder });
   } catch (err) {
     next(err);
   }
@@ -241,13 +258,14 @@ export function getAlertOperations(req: Request, res: Response, next: NextFuncti
 export function confirmAlert(req: Request, res: Response, next: NextFunction) {
   try {
     const { id } = req.params;
-    const { operator, remark } = req.body;
+    const { operator, confirmed_by, remark, auto_create_work_order, work_order_assignee, expected_finish_hours } = req.body;
+    const op = operator || confirmed_by;
 
-    if (!operator) {
+    if (!op) {
       throw new AppError('操作人不能为空', 400);
     }
 
-    const alert = get('SELECT * FROM alerts WHERE id = ?', [id]);
+    const alert = get<any>('SELECT * FROM alerts WHERE id = ?', [id]);
     if (!alert) {
       throw new AppError('告警不存在', 404, 404);
     }
@@ -257,16 +275,52 @@ export function confirmAlert(req: Request, res: Response, next: NextFunction) {
       UPDATE alerts 
       SET status = 'confirmed', confirmed_by = ?, confirmed_at = ?
       WHERE id = ?
-    `, [operator, now, id]);
+    `, [op, now, id]);
 
     const opId = generateId();
     run(`
       INSERT INTO alert_operations (id, alert_id, operation_type, operator, remark)
       VALUES (?, ?, 'confirm', ?, ?)
-    `, [opId, id, operator, remark || '']);
+    `, [opId, id, op, remark || '']);
 
-    const updated = get('SELECT * FROM alerts WHERE id = ?', [id]);
-    return success(res, updated, '确认成功');
+    let createdWorkOrder: any = null;
+    if (auto_create_work_order === true && !alert.work_order_id) {
+      const woId = generateId();
+      const woTitle = `[${alert.alert_level === 'critical' ? '紧急' : '预警'}] ${alert.title}`;
+      const expectedFinish = expected_finish_hours
+        ? dayjs(now).add(Number(expected_finish_hours), 'hour').format('YYYY-MM-DD HH:mm:ss')
+        : null;
+      const woStatus = work_order_assignee ? 'assigned' : 'created';
+
+      run(`INSERT INTO work_orders
+          (id, alert_id, point_id, title, description, work_order_type, priority,
+           status, creator, assignee, assigned_at, expected_finish_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [woId, alert.id, alert.point_id, woTitle, alert.content,
+          alert.alert_type === 'device_offline' ? 'device_maintenance' : 'emergency_response',
+          alert.alert_level === 'critical' ? 'urgent' : 'high',
+          woStatus, op, work_order_assignee || null,
+          work_order_assignee ? now : null, expectedFinish]);
+
+      run(`UPDATE alerts SET work_order_id = ? WHERE id = ?`, [woId, alert.id]);
+
+      run(`INSERT INTO work_order_operations (id, work_order_id, operation_type, operator, remark)
+           VALUES (?, ?, 'create', ?, ?)`,
+        [generateId(), woId, op, `告警确认后自动生成工单：${woTitle}`]);
+      if (work_order_assignee) {
+        run(`INSERT INTO work_order_operations (id, work_order_id, operation_type, operator, remark)
+             VALUES (?, ?, 'assign', ?, ?)`,
+          [generateId(), woId, op, `确认时自动派工给 ${work_order_assignee}`]);
+      }
+      run(`INSERT INTO alert_operations (id, alert_id, operation_type, operator, remark)
+           VALUES (?, ?, 'assign', ?, ?)`,
+        [generateId(), alert.id, op, `已自动生成关联工单：${woTitle}`]);
+
+      createdWorkOrder = get('SELECT * FROM work_orders WHERE id = ?', [woId]);
+    }
+
+    const updated = get<any>('SELECT * FROM alerts WHERE id = ?', [id]);
+    return success(res, { ...updated, created_work_order: createdWorkOrder }, '确认成功');
   } catch (err) {
     next(err);
   }

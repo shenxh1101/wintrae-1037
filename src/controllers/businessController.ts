@@ -80,7 +80,7 @@ export function getDutyBoard(req: Request, res: Response, next: NextFunction) {
     `);
 
     const offlinePoints = all<any>(`
-      SELECT id, name, code, type, last_report_time,
+      SELECT id, name, code, type, last_report_time, district, responsibility_area, person_in_charge, contact_phone,
              ROUND((JULIANDAY('now', 'localtime') - JULIANDAY(last_report_time)) * 1440) as offline_minutes
       FROM monitoring_points
       WHERE status = 'active' AND device_status = 'offline'
@@ -90,7 +90,9 @@ export function getDutyBoard(req: Request, res: Response, next: NextFunction) {
     const pendingAlerts = all<any>(`
       SELECT a.id, a.point_id, a.alert_type, a.alert_level, a.title, a.content,
              a.value, a.threshold, a.status, a.report_time, a.created_at,
-             mp.name as point_name, mp.code as point_code, mp.type as point_type
+             a.confirmed_by, a.assigned_to,
+             mp.name as point_name, mp.code as point_code, mp.type as point_type,
+             mp.district, mp.responsibility_area, mp.person_in_charge, mp.contact_phone
       FROM alerts a
       JOIN monitoring_points mp ON a.point_id = mp.id
       WHERE a.status IN ('pending', 'confirmed', 'assigned')
@@ -99,32 +101,78 @@ export function getDutyBoard(req: Request, res: Response, next: NextFunction) {
         a.created_at DESC
     `);
 
+    const allActivePoints = all<any>(`
+      SELECT id, name, code, type, device_status, last_report_time,
+             district, responsibility_area, person_in_charge, contact_phone
+      FROM monitoring_points WHERE status = 'active'
+    `);
+
     const typeLabels: Record<string, string> = {
       river: '河道',
       reservoir: '水库',
       pumping_station: '泵站'
     };
 
-    const groupedByType = ['river', 'reservoir', 'pumping_station'].map(type => {
-      const typePoints = {
-        type,
-        type_name: typeLabels[type],
-        high_water: highWaterPoints.filter((p: any) => p.type === type),
-        heavy_rain: heavyRainPoints.filter((p: any) => p.type === type),
-        offline: offlinePoints.filter((p: any) => p.type === type),
-        pending_alerts: pendingAlerts.filter((a: any) => a.point_type === type)
-      };
+    function buildGroup(key: string | null, keyName: string, points: any[]) {
+      const pointIds = points.map(p => p.id);
+      const groupHighWater = highWaterPoints.filter((p: any) => pointIds.includes(p.id));
+      const groupHeavyRain = heavyRainPoints.filter((p: any) => pointIds.includes(p.id));
+      const groupOffline = offlinePoints.filter((p: any) => pointIds.includes(p.id));
+      const groupPending = pendingAlerts.filter((a: any) => pointIds.includes(a.point_id));
       return {
-        ...typePoints,
+        group_key: key,
+        group_name: keyName,
+        point_count: points.length,
+        online_count: points.filter((p: any) => p.device_status === 'online').length,
+        offline_count: points.filter((p: any) => p.device_status === 'offline').length,
+        points: points.map(p => ({
+          id: p.id, name: p.name, code: p.code, type: p.type,
+          type_name: typeLabels[p.type] || p.type,
+          device_status: p.device_status,
+          last_report_time: p.last_report_time,
+          person_in_charge: p.person_in_charge,
+          contact_phone: p.contact_phone,
+          has_high_water: groupHighWater.some((h: any) => h.id === p.id),
+          has_heavy_rain: groupHeavyRain.some((h: any) => h.id === p.id),
+          pending_alerts: groupPending.filter((a: any) => a.point_id === p.id)
+        })),
+        high_water: groupHighWater,
+        heavy_rain: groupHeavyRain,
+        offline: groupOffline,
+        pending_alerts: groupPending,
         summary: {
-          high_water_count: typePoints.high_water.length,
-          heavy_rain_count: typePoints.heavy_rain.length,
-          offline_count: typePoints.offline.length,
-          pending_alert_count: typePoints.pending_alerts.length,
-          critical_count: typePoints.pending_alerts.filter((a: any) => a.alert_level === 'critical').length
+          high_water_count: groupHighWater.length,
+          heavy_rain_count: groupHeavyRain.length,
+          offline_count: groupOffline.length,
+          pending_alert_count: groupPending.length,
+          critical_count: groupPending.filter((a: any) => a.alert_level === 'critical').length
         }
       };
+    }
+
+    const groupedByType = ['river', 'reservoir', 'pumping_station'].map(type => {
+      const points = allActivePoints.filter((p: any) => p.type === type);
+      return buildGroup(type, typeLabels[type] || type, points);
     });
+
+    const districtMap = new Map<string, any[]>();
+    const areaMap = new Map<string, any[]>();
+    allActivePoints.forEach((p: any) => {
+      const d = p.district || '未设置行政区';
+      if (!districtMap.has(d)) districtMap.set(d, []);
+      districtMap.get(d)!.push(p);
+      const a = p.responsibility_area || '未设置责任片区';
+      if (!areaMap.has(a)) areaMap.set(a, []);
+      areaMap.get(a)!.push(p);
+    });
+
+    const groupedByDistrict = Array.from(districtMap.entries())
+      .sort((a, b) => a[0].localeCompare(b[0]))
+      .map(([k, v]) => buildGroup(k, k, v));
+
+    const groupedByArea = Array.from(areaMap.entries())
+      .sort((a, b) => a[0].localeCompare(b[0]))
+      .map(([k, v]) => buildGroup(k, k, v));
 
     const overallSummary = {
       high_water_count: highWaterPoints.length,
@@ -159,6 +207,8 @@ export function getDutyBoard(req: Request, res: Response, next: NextFunction) {
       alert_stats: alertStats,
       overall_summary: overallSummary,
       grouped_by_type: groupedByType,
+      grouped_by_district: groupedByDistrict,
+      grouped_by_area: groupedByArea,
       high_water_points: highWaterPoints,
       heavy_rain_points: heavyRainPoints,
       offline_points: offlinePoints,
@@ -451,6 +501,163 @@ export function generateSmsContent(req: Request, res: Response, next: NextFuncti
   }
 }
 
+export function generateGroupBriefing(req: Request, res: Response, next: NextFunction) {
+  try {
+    const { category } = req.body;
+    const categories = category ? (Array.isArray(category) ? category : [category]) : ['critical_alert', 'long_offline', 'alert_overdue'];
+
+    const alertTypeLabels: Record<string, string> = {
+      water_level: '水位超限',
+      rainfall: '雨量突增',
+      device_offline: '设备离线'
+    };
+    const alertLevelLabels: Record<string, string> = {
+      critical: '🔴 紧急',
+      warning: '🟠 警告',
+      info: '🟡 提示'
+    };
+
+    const items: any[] = [];
+
+    if (categories.includes('critical_alert')) {
+      const criticalAlerts = all<any>(`
+        SELECT a.id, a.point_id, a.alert_type, a.alert_level, a.title, a.content, a.value, a.threshold,
+               a.status, a.report_time, a.created_at, a.confirmed_by, a.assigned_to,
+               mp.name as point_name, mp.code as point_code, mp.district, mp.responsibility_area,
+               mp.person_in_charge, mp.contact_phone
+        FROM alerts a
+        JOIN monitoring_points mp ON a.point_id = mp.id
+        WHERE a.alert_level = 'critical' AND a.status IN ('pending', 'confirmed', 'assigned')
+        ORDER BY a.created_at DESC
+      `);
+      criticalAlerts.forEach((a: any) => {
+        const suggestion = a.alert_type === 'water_level'
+          ? '立即组织现场巡查，加密监测频率，做好防汛应急队伍和物资待命准备'
+          : a.alert_type === 'rainfall'
+          ? '加强雨情监测，警惕山洪滑坡等次生灾害，通知下游受影响区域做好防范'
+          : '立即通知运维人员赴现场检查供电、网络和传感器状态';
+        items.push({
+          category: 'critical_alert',
+          category_label: '紧急告警',
+          emoji: '🚨',
+          title: `【紧急告警】${a.point_name} - ${alertTypeLabels[a.alert_type]}`,
+          point_name: a.point_name,
+          point_code: a.point_code,
+          district: a.district,
+          responsibility_area: a.responsibility_area,
+          person_in_charge: a.person_in_charge || a.assigned_to || a.confirmed_by || '待指派负责人',
+          contact_phone: a.contact_phone,
+          risk: `${alertLevelLabels[a.alert_level]} ${a.title}。当前值 ${a.value}，阈值 ${a.threshold}`,
+          created_at: a.created_at,
+          suggested_action: suggestion
+        });
+      });
+    }
+
+    if (categories.includes('long_offline')) {
+      const longOfflinePoints = all<any>(`
+        SELECT id, name, code, type, district, responsibility_area, person_in_charge, contact_phone,
+               last_report_time,
+               ROUND((JULIANDAY('now', 'localtime') - JULIANDAY(last_report_time)) * 1440) as offline_minutes
+        FROM monitoring_points
+        WHERE status = 'active' AND device_status = 'offline'
+          AND ROUND((JULIANDAY('now', 'localtime') - JULIANDAY(last_report_time)) * 1440) >= 60
+        ORDER BY offline_minutes DESC
+      `);
+      longOfflinePoints.forEach((p: any) => {
+        items.push({
+          category: 'long_offline',
+          category_label: '设备长时间离线',
+          emoji: '📴',
+          title: `【设备离线】${p.name} 已离线超过 ${p.offline_minutes} 分钟`,
+          point_name: p.name,
+          point_code: p.code,
+          district: p.district,
+          responsibility_area: p.responsibility_area,
+          person_in_charge: p.person_in_charge || '待指派负责人',
+          contact_phone: p.contact_phone,
+          risk: `最后上报时间：${p.last_report_time}，累计离线 ${p.offline_minutes} 分钟，可能影响水情监测连续性`,
+          last_report_time: p.last_report_time,
+          offline_minutes: p.offline_minutes,
+          suggested_action: '请立即联系运维人员赴现场排查供电、网络连接及传感器工作状态，必要时启用备用采集设备'
+        });
+      });
+    }
+
+    if (categories.includes('alert_overdue')) {
+      const nowStr = dayjs().format('YYYY-MM-DD HH:mm:ss');
+      const overdueAlerts = all<any>(`
+        SELECT a.id, a.point_id, a.alert_type, a.alert_level, a.title, a.content, a.status,
+               a.report_time, a.created_at, a.confirmed_by, a.assigned_to,
+               mp.name as point_name, mp.code as point_code, mp.district, mp.responsibility_area,
+               mp.person_in_charge, mp.contact_phone,
+               ROUND((JULIANDAY(?) - JULIANDAY(a.created_at)) * 1440) as pending_minutes
+        FROM alerts a
+        JOIN monitoring_points mp ON a.point_id = mp.id
+        WHERE a.status IN ('pending', 'confirmed', 'assigned')
+          AND ROUND((JULIANDAY(?) - JULIANDAY(a.created_at)) * 1440) >= 120
+        ORDER BY pending_minutes DESC
+      `, [nowStr, nowStr]);
+      overdueAlerts.forEach((a: any) => {
+        items.push({
+          category: 'alert_overdue',
+          category_label: '告警超时未闭环',
+          emoji: '⏰',
+          title: `【超时未闭环】${a.point_name} - ${alertTypeLabels[a.alert_type]} 已待处理 ${a.pending_minutes} 分钟`,
+          point_name: a.point_name,
+          point_code: a.point_code,
+          district: a.district,
+          responsibility_area: a.responsibility_area,
+          person_in_charge: a.assigned_to || a.confirmed_by || a.person_in_charge || '待指派负责人',
+          contact_phone: a.contact_phone,
+          risk: `${alertLevelLabels[a.alert_level]} ${a.title}，告警产生于 ${a.created_at}，已待处理 ${a.pending_minutes} 分钟仍未闭环`,
+          created_at: a.created_at,
+          pending_minutes: a.pending_minutes,
+          suggested_action: '请立即督办相关负责人，明确处理时限；必要时升级上报值班领导，同步生成运维工单跟踪处置'
+        });
+      });
+    }
+
+    const briefingParts: string[] = [];
+    briefingParts.push(`═════════════════════════════`);
+    briefingParts.push(`📢 智慧水利值班群简报`);
+    briefingParts.push(`生成时间：${dayjs().format('YYYY-MM-DD HH:mm:ss')}`);
+    briefingParts.push(`═════════════════════════════`);
+    briefingParts.push(``);
+
+    if (items.length === 0) {
+      briefingParts.push(`✅ 当前无紧急告警、无长时间离线设备、无超时未闭环告警，系统运行平稳。`);
+    } else {
+      briefingParts.push(`📊 本日重点关注事项（共 ${items.length} 项）：`);
+      briefingParts.push(``);
+      items.forEach((it, idx) => {
+        briefingParts.push(`${idx + 1}. ${it.emoji} ${it.title}`);
+        briefingParts.push(`   📍 站点：${it.point_name}${it.point_code ? '(' + it.point_code + ')' : ''}`);
+        if (it.district) briefingParts.push(`   🏛 行政区：${it.district}`);
+        if (it.responsibility_area) briefingParts.push(`   🎯 责任片区：${it.responsibility_area}`);
+        briefingParts.push(`   👤 负责人：${it.person_in_charge}${it.contact_phone ? ' / ' + it.contact_phone : ''}`);
+        briefingParts.push(`   ⚠️ 当前风险：${it.risk}`);
+        briefingParts.push(`   💡 建议动作：${it.suggested_action}`);
+        briefingParts.push(``);
+      });
+      briefingParts.push(`请相关负责人尽快响应并反馈处置进展，值班人员跟踪闭环。`);
+    }
+
+    briefingParts.push(`═════════════════════════════`);
+    const briefingText = briefingParts.join('\n');
+
+    return success(res, {
+      generated_at: dayjs().format('YYYY-MM-DD HH:mm:ss'),
+      categories,
+      total_items: items.length,
+      items,
+      briefing_text: briefingText
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
 export function getDailyReport(req: Request, res: Response, next: NextFunction) {
   try {
     const { date } = req.query;
@@ -625,6 +832,36 @@ export function getDailyReport(req: Request, res: Response, next: NextFunction) 
       assigned: '已转派'
     };
 
+    const overdueWorkOrders = all<any>(`
+      SELECT wo.id, wo.title, wo.status, wo.priority, wo.work_order_type,
+             wo.assignee, wo.creator, wo.expected_finish_at, wo.created_at,
+             mp.name as point_name, mp.code as point_code, mp.type as point_type,
+             mp.district, mp.responsibility_area, mp.person_in_charge,
+             (CAST(strftime('%s','now','localtime') AS INTEGER) - CAST(strftime('%s', wo.expected_finish_at) AS INTEGER)) / 60 as overdue_minutes
+      FROM work_orders wo
+      JOIN monitoring_points mp ON wo.point_id = mp.id
+      WHERE wo.expected_finish_at IS NOT NULL
+        AND wo.status NOT IN ('accepted', 'closed')
+        AND wo.expected_finish_at < datetime('now', 'localtime')
+      ORDER BY wo.expected_finish_at ASC
+    `);
+
+    const workOrderStatusLabels: Record<string, string> = {
+      created: '已创建',
+      assigned: '已派工',
+      in_progress: '处理中',
+      resolved: '待验收',
+      accepted: '已验收',
+      closed: '已关闭'
+    };
+
+    const workOrderPriorityLabels: Record<string, string> = {
+      low: '低',
+      normal: '普通',
+      high: '高',
+      urgent: '紧急'
+    };
+
     const groupedRiskByType: Record<string, any> = {};
     ['river', 'reservoir', 'pumping_station'].forEach(type => {
       groupedRiskByType[type] = {
@@ -632,6 +869,7 @@ export function getDailyReport(req: Request, res: Response, next: NextFunction) 
         over_warning: [...overWarningPoints, ...overCriticalPoints].filter(p => p.type === type),
         offline: offlinePoints.filter(p => p.type === type),
         pending_alerts: pendingAlertsDetail.filter(a => a.point_type === type),
+        overdue_work_orders: overdueWorkOrders.filter(w => w.point_type === type),
         rainfall_points: pointReports.filter(p => p.type === type && p.rainfall && p.rainfall.total_rainfall > 0)
       };
     });
@@ -646,6 +884,7 @@ export function getDailyReport(req: Request, res: Response, next: NextFunction) 
     reportTextParts.push(`  • 超警站点：${overWarningPoints.length + overCriticalPoints.length} 个（紧急${overCriticalPoints.length}个，预警${overWarningPoints.length}个）`);
     reportTextParts.push(`  • 累计降雨：${totalRainfall.toFixed(1)} 毫米`);
     reportTextParts.push(`  • 今日告警：${alertStats.total || 0} 条，已处理${alertStats.closed_alerts || 0}条，待闭环${pendingAlerts}条`);
+    reportTextParts.push(`  • 超时工单：${overdueWorkOrders.length} 条`);
     reportTextParts.push(`  • 人工巡查：${inspectionCount.cnt || 0} 次`);
     reportTextParts.push('');
 
@@ -653,7 +892,7 @@ export function getDailyReport(req: Request, res: Response, next: NextFunction) 
       const group = groupedRiskByType[type];
       reportTextParts.push(`【${group.type_name}站点风险分析】`);
       
-      if (group.over_warning.length === 0 && group.offline.length === 0 && group.pending_alerts.length === 0) {
+      if (group.over_warning.length === 0 && group.offline.length === 0 && group.pending_alerts.length === 0 && group.overdue_work_orders.length === 0) {
         reportTextParts.push(`  • 运行状态：✅ 全部正常，无风险点`);
       } else {
         if (group.over_warning.length > 0) {
@@ -677,6 +916,13 @@ export function getDailyReport(req: Request, res: Response, next: NextFunction) 
             reportTextParts.push(`      状态：${statusLabels[a.status]}，负责人：${owner}`);
           });
         }
+        if (group.overdue_work_orders.length > 0) {
+          reportTextParts.push(`  • 🚨 超时工单（${group.overdue_work_orders.length}条）：`);
+          group.overdue_work_orders.forEach((w: any) => {
+            reportTextParts.push(`    - [${workOrderPriorityLabels[w.priority] || w.priority}] ${w.point_name} - ${w.title}`);
+            reportTextParts.push(`      状态：${workOrderStatusLabels[w.status] || w.status}，处理人：${w.assignee || '未分配'}，已超时${Math.max(0, w.overdue_minutes || 0)}分钟`);
+          });
+        }
       }
       reportTextParts.push('');
     });
@@ -698,6 +944,22 @@ export function getDailyReport(req: Request, res: Response, next: NextFunction) 
       reportTextParts.push('');
     }
 
+    if (overdueWorkOrders.length > 0) {
+      reportTextParts.push(`【超时未处理工单清单】`);
+      overdueWorkOrders.forEach((w: any, i: number) => {
+        reportTextParts.push(`  ${i + 1}. [${workOrderPriorityLabels[w.priority] || w.priority}] ${w.point_name}`);
+        reportTextParts.push(`     标题：${w.title}`);
+        reportTextParts.push(`     状态：${workOrderStatusLabels[w.status] || w.status}`);
+        reportTextParts.push(`     处理人：${w.assignee || '未分配'}`);
+        reportTextParts.push(`     预计完成：${w.expected_finish_at}`);
+        reportTextParts.push(`     已超时：${Math.max(0, w.overdue_minutes || 0)} 分钟`);
+        reportTextParts.push('');
+      });
+    } else {
+      reportTextParts.push(`【超时未处理工单清单】✅ 今日无超时工单`);
+      reportTextParts.push('');
+    }
+
     reportTextParts.push(`【明日工作建议】`);
     if (overCriticalPoints.length > 0) {
       reportTextParts.push(`  • 重点关注超保证水位站点，持续做好防汛应急准备`);
@@ -708,7 +970,10 @@ export function getDailyReport(req: Request, res: Response, next: NextFunction) 
     if (pendingAlerts > 0) {
       reportTextParts.push(`  • 跟进 ${pendingAlerts} 条未闭环告警的处置进度，确保及时响应`);
     }
-    if (overCriticalPoints.length === 0 && offlinePoints.length === 0 && pendingAlerts === 0) {
+    if (overdueWorkOrders.length > 0) {
+      reportTextParts.push(`  • ⚠️ 立即督办 ${overdueWorkOrders.length} 条超时工单，明确责任和整改时限`);
+    }
+    if (overCriticalPoints.length === 0 && offlinePoints.length === 0 && pendingAlerts === 0 && overdueWorkOrders.length === 0) {
       reportTextParts.push(`  • 各站点运行良好，继续按计划开展日常巡检`);
     }
 
@@ -722,6 +987,8 @@ export function getDailyReport(req: Request, res: Response, next: NextFunction) 
       report_text_parts: reportTextParts,
       grouped_risks: groupedRiskByType,
       pending_alerts_detail: pendingAlertsDetail,
+      overdue_work_orders: overdueWorkOrders,
+      work_order_statistics: { total_overdue: overdueWorkOrders.length },
       point_reports: pointReports,
       alert_statistics: alertStats,
       inspection_count: inspectionCount.cnt || 0,
@@ -934,13 +1201,44 @@ export function getMonthlyReport(req: Request, res: Response, next: NextFunction
       assigned: '已转派'
     };
 
+    const overdueWorkOrders = all<any>(`
+      SELECT wo.id, wo.title, wo.status, wo.priority, wo.work_order_type,
+             wo.assignee, wo.creator, wo.expected_finish_at, wo.created_at,
+             mp.name as point_name, mp.code as point_code, mp.type as point_type,
+             mp.district, mp.responsibility_area, mp.person_in_charge,
+             (CAST(strftime('%s','now','localtime') AS INTEGER) - CAST(strftime('%s', wo.expected_finish_at) AS INTEGER)) / 60 as overdue_minutes
+      FROM work_orders wo
+      JOIN monitoring_points mp ON wo.point_id = mp.id
+      WHERE wo.expected_finish_at IS NOT NULL
+        AND wo.status NOT IN ('accepted', 'closed')
+        AND wo.expected_finish_at < datetime('now', 'localtime')
+      ORDER BY wo.expected_finish_at ASC
+    `);
+
+    const workOrderStatusLabels: Record<string, string> = {
+      created: '已创建',
+      assigned: '已派工',
+      in_progress: '处理中',
+      resolved: '待验收',
+      accepted: '已验收',
+      closed: '已关闭'
+    };
+
+    const workOrderPriorityLabels: Record<string, string> = {
+      low: '低',
+      normal: '普通',
+      high: '高',
+      urgent: '紧急'
+    };
+
     const groupedRiskByType: Record<string, any> = {};
     ['river', 'reservoir', 'pumping_station'].forEach(type => {
       groupedRiskByType[type] = {
         type_name: typeLabels[type],
         over_warning: [...overWarningPointsMonth, ...overCriticalPointsMonth].filter(p => p.type === type),
         offline: offlinePoints.filter(p => p.type === type),
-        pending_alerts: pendingAlertsDetail.filter(a => a.point_type === type)
+        pending_alerts: pendingAlertsDetail.filter(a => a.point_type === type),
+        overdue_work_orders: overdueWorkOrders.filter(w => w.point_type === type)
       };
     });
 
@@ -957,6 +1255,7 @@ export function getMonthlyReport(req: Request, res: Response, next: NextFunction
     }
     reportTextParts.push(`  • 本月告警：${monthSummary.total_alerts || 0} 条（水位${monthSummary.water_level_alerts || 0}、雨量${monthSummary.rainfall_alerts || 0}、设备${monthSummary.device_alerts || 0}）`);
     reportTextParts.push(`  • 闭环情况：已闭环${monthSummary.closed_alerts || 0}条，待闭环${pendingAlerts}条`);
+    reportTextParts.push(`  • 超时工单：${overdueWorkOrders.length} 条`);
     reportTextParts.push(`  • 人工巡查：${inspectionSummary.total_inspections || 0} 次，覆盖 ${inspectionSummary.inspected_points || 0} 个站点`);
     reportTextParts.push('');
 
@@ -964,7 +1263,7 @@ export function getMonthlyReport(req: Request, res: Response, next: NextFunction
       const group = groupedRiskByType[type];
       reportTextParts.push(`【${group.type_name}站点月度风险分析】`);
       
-      if (group.over_warning.length === 0 && group.offline.length === 0 && group.pending_alerts.length === 0) {
+      if (group.over_warning.length === 0 && group.offline.length === 0 && group.pending_alerts.length === 0 && group.overdue_work_orders.length === 0) {
         reportTextParts.push(`  • 运行状态：✅ 本月运行良好，无异常风险点`);
       } else {
         if (group.over_warning.length > 0) {
@@ -988,6 +1287,13 @@ export function getMonthlyReport(req: Request, res: Response, next: NextFunction
             reportTextParts.push(`      状态：${statusLabels[a.status]}，负责人：${owner}`);
           });
         }
+        if (group.overdue_work_orders.length > 0) {
+          reportTextParts.push(`  • 🚨 超时工单（${group.overdue_work_orders.length}条）：`);
+          group.overdue_work_orders.forEach((w: any) => {
+            reportTextParts.push(`    - [${workOrderPriorityLabels[w.priority] || w.priority}] ${w.point_name} - ${w.title}`);
+            reportTextParts.push(`      状态：${workOrderStatusLabels[w.status] || w.status}，处理人：${w.assignee || '未分配'}，已超时${Math.max(0, w.overdue_minutes || 0)}分钟`);
+          });
+        }
       }
       reportTextParts.push('');
     });
@@ -1009,6 +1315,22 @@ export function getMonthlyReport(req: Request, res: Response, next: NextFunction
       reportTextParts.push('');
     }
 
+    if (overdueWorkOrders.length > 0) {
+      reportTextParts.push(`【超时未处理工单清单】`);
+      overdueWorkOrders.forEach((w: any, i: number) => {
+        reportTextParts.push(`  ${i + 1}. [${workOrderPriorityLabels[w.priority] || w.priority}] ${w.point_name}`);
+        reportTextParts.push(`     标题：${w.title}`);
+        reportTextParts.push(`     状态：${workOrderStatusLabels[w.status] || w.status}`);
+        reportTextParts.push(`     处理人：${w.assignee || '未分配'}`);
+        reportTextParts.push(`     预计完成：${w.expected_finish_at}`);
+        reportTextParts.push(`     已超时：${Math.max(0, w.overdue_minutes || 0)} 分钟`);
+        reportTextParts.push('');
+      });
+    } else {
+      reportTextParts.push(`【超时未处理工单清单】✅ 本月无超时工单`);
+      reportTextParts.push('');
+    }
+
     reportTextParts.push(`【下月工作重点】`);
     if (overCriticalPointsMonth.length > 0) {
       reportTextParts.push(`  • 针对超保证水位站点，完善防汛应急预案和物资储备`);
@@ -1019,8 +1341,11 @@ export function getMonthlyReport(req: Request, res: Response, next: NextFunction
     if (pendingAlerts > 0) {
       reportTextParts.push(`  • 重点跟进 ${pendingAlerts} 条未闭环告警，明确责任人和完成时限`);
     }
+    if (overdueWorkOrders.length > 0) {
+      reportTextParts.push(`  • ⚠️ 集中督办 ${overdueWorkOrders.length} 条超时工单，纳入月度考核`);
+    }
     reportTextParts.push(`  • 继续做好日常巡查，加强降雨和汛期监测预警`);
-    if (overCriticalPointsMonth.length === 0 && offlinePoints.length === 0 && pendingAlerts === 0) {
+    if (overCriticalPointsMonth.length === 0 && offlinePoints.length === 0 && pendingAlerts === 0 && overdueWorkOrders.length === 0) {
       reportTextParts.push(`  • 本月运行良好，继续保持常态化运维管理`);
     }
 
@@ -1038,6 +1363,8 @@ export function getMonthlyReport(req: Request, res: Response, next: NextFunction
       report_text_parts: reportTextParts,
       grouped_risks: groupedRiskByType,
       pending_alerts_detail: pendingAlertsDetail,
+      overdue_work_orders: overdueWorkOrders,
+      work_order_statistics: { total_overdue: overdueWorkOrders.length },
       points,
       daily_water_stats: dailyWaterStats,
       daily_alert_stats: alertStats,

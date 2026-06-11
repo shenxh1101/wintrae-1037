@@ -156,19 +156,60 @@ export async function initDatabase() {
       notes TEXT,
       created_at TEXT DEFAULT (datetime('now', 'localtime'))
     );
+
+    CREATE TABLE IF NOT EXISTS work_orders (
+      id TEXT PRIMARY KEY,
+      alert_id TEXT,
+      point_id TEXT NOT NULL,
+      title TEXT NOT NULL,
+      description TEXT,
+      work_order_type TEXT NOT NULL,
+      priority TEXT DEFAULT 'normal',
+      status TEXT DEFAULT 'created',
+      creator TEXT NOT NULL,
+      assignee TEXT,
+      assigned_at TEXT,
+      expected_finish_at TEXT,
+      actual_finish_at TEXT,
+      site_result TEXT,
+      acceptance_result TEXT,
+      accepted_by TEXT,
+      accepted_at TEXT,
+      created_at TEXT DEFAULT (datetime('now', 'localtime')),
+      updated_at TEXT DEFAULT (datetime('now', 'localtime')),
+      FOREIGN KEY (alert_id) REFERENCES alerts(id),
+      FOREIGN KEY (point_id) REFERENCES monitoring_points(id)
+    );
+
+    CREATE TABLE IF NOT EXISTS work_order_operations (
+      id TEXT PRIMARY KEY,
+      work_order_id TEXT NOT NULL,
+      operation_type TEXT NOT NULL,
+      operator TEXT NOT NULL,
+      remark TEXT,
+      created_at TEXT DEFAULT (datetime('now', 'localtime')),
+      FOREIGN KEY (work_order_id) REFERENCES work_orders(id)
+    );
   `;
 
   db.run(createTablesSQL);
   saveDatabase();
 
-  const migrationSQL = `
-    ALTER TABLE monitoring_points ADD COLUMN last_recovery_time TEXT;
-  `;
-  try {
-    db.run(migrationSQL);
-    saveDatabase();
-  } catch (e) {
+  const migrationSQLs = [
+    `ALTER TABLE monitoring_points ADD COLUMN last_recovery_time TEXT`,
+    `ALTER TABLE monitoring_points ADD COLUMN district TEXT`,
+    `ALTER TABLE monitoring_points ADD COLUMN responsibility_area TEXT`,
+    `ALTER TABLE monitoring_points ADD COLUMN person_in_charge TEXT`,
+    `ALTER TABLE monitoring_points ADD COLUMN contact_phone TEXT`,
+    `ALTER TABLE alerts ADD COLUMN work_order_id TEXT`
+  ];
+  for (const sql of migrationSQLs) {
+    try {
+      db.run(sql);
+    } catch (e) {
+    }
   }
+  saveDatabase();
 
   console.log('数据库初始化完成');
 }

@@ -5,6 +5,7 @@ import {
   getSchedulingSuggestions,
   generateSchedulingSuggestion,
   generateSmsContent,
+  generateGroupBriefing,
   getDailyReport,
   getMonthlyReport,
   getApiLogs
@@ -19,6 +20,7 @@ router.get('/scheduling-suggestions', getSchedulingSuggestions);
 router.post('/scheduling-suggestions/generate', generateSchedulingSuggestion);
 
 router.post('/sms/generate', generateSmsContent);
+router.post('/sms/group-briefing', generateGroupBriefing);
 
 router.get('/reports/daily', getDailyReport);
 router.get('/reports/monthly', getMonthlyReport);

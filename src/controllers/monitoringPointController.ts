@@ -3,7 +3,7 @@ import { get, all, run } from '../database/connection';
 import { success, paginate } from '../utils/response';
 import { generateId, buildWhereClause } from '../utils/common';
 import { AppError } from '../middlewares/errorHandler';
-import { getDeviceHealth, getAllDevicesHealth } from '../services/deviceMonitor';
+import { getDeviceHealth, getAllDevicesHealth, getDeviceHealthTrend, getAllDevicesHealthTrend } from '../services/deviceMonitor';
 
 export function getMonitoringPoints(req: Request, res: Response, next: NextFunction) {
   try {
@@ -65,7 +65,8 @@ export function createMonitoringPoint(req: Request, res: Response, next: NextFun
     const { 
       name, code, type, category, location, longitude, latitude,
       warning_water_level, critical_water_level, normal_water_level,
-      warning_rainfall, description
+      warning_rainfall, description, district, responsibility_area,
+      person_in_charge, contact_phone
     } = req.body;
 
     if (!name || !code || !type) {
@@ -82,14 +83,16 @@ export function createMonitoringPoint(req: Request, res: Response, next: NextFun
       INSERT INTO monitoring_points 
         (id, name, code, type, category, location, longitude, latitude,
          warning_water_level, critical_water_level, normal_water_level,
-         warning_rainfall, description)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         warning_rainfall, description, district, responsibility_area,
+         person_in_charge, contact_phone)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `, [
       id, name, code, type, category || 'medium', location || '',
       longitude || null, latitude || null,
       warning_water_level || null, critical_water_level || null,
       normal_water_level || null, warning_rainfall || 50,
-      description || ''
+      description || '', district || null, responsibility_area || null,
+      person_in_charge || null, contact_phone || null
     ]);
 
     const point = get('SELECT * FROM monitoring_points WHERE id = ?', [id]);
@@ -105,7 +108,8 @@ export function updateMonitoringPoint(req: Request, res: Response, next: NextFun
     const { 
       name, type, category, location, longitude, latitude,
       warning_water_level, critical_water_level, normal_water_level,
-      warning_rainfall, status, device_status, description
+      warning_rainfall, status, device_status, description,
+      district, responsibility_area, person_in_charge, contact_phone
     } = req.body;
 
     const existing = get('SELECT id FROM monitoring_points WHERE id = ?', [id]);
@@ -119,7 +123,8 @@ export function updateMonitoringPoint(req: Request, res: Response, next: NextFun
     const fieldMap: Record<string, any> = {
       name, type, category, location, longitude, latitude,
       warning_water_level, critical_water_level, normal_water_level,
-      warning_rainfall, status, device_status, description
+      warning_rainfall, status, device_status, description,
+      district, responsibility_area, person_in_charge, contact_phone
     };
 
     for (const [key, value] of Object.entries(fieldMap)) {
@@ -229,6 +234,52 @@ export function getAllDeviceHealthStatus(req: Request, res: Response, next: Next
       list: healthList,
       statistics: stats
     });
+  } catch (err) {
+    next(err);
+  }
+}
+
+export function getDeviceHealthTrendStatus(req: Request, res: Response, next: NextFunction) {
+  try {
+    const { id } = req.params;
+    const { range } = req.query;
+    const validRange = range === '7d' ? '7d' : '24h';
+    const trend = getDeviceHealthTrend(id, validRange);
+    if (!trend) {
+      throw new AppError('监测点不存在', 404, 404);
+    }
+    return success(res, trend);
+  } catch (err) {
+    next(err);
+  }
+}
+
+export function getAllDeviceHealthTrendStatus(req: Request, res: Response, next: NextFunction) {
+  try {
+    const { range, type, sort } = req.query;
+    const validRange = range === '7d' ? '7d' : '24h';
+    let list = getAllDevicesHealthTrend(validRange);
+    if (type) {
+      list = list.filter(t => t.point_type === type);
+    }
+    if (sort === 'online_rate') {
+      list = [...list].sort((a, b) => a.online_rate - b.online_rate);
+    } else if (sort === 'offline_count') {
+      list = [...list].sort((a, b) => b.offline_count - a.offline_count);
+    } else if (sort === 'alerts') {
+      list = [...list].sort((a, b) => b.total_alerts - a.total_alerts);
+    }
+
+    const stats = {
+      range: validRange,
+      total: list.length,
+      avg_online_rate: list.length > 0 ? Math.round(list.reduce((s, t) => s + t.online_rate, 0) / list.length) : 0,
+      total_offline_count: list.reduce((s, t) => s + t.offline_count, 0),
+      total_recovery_count: list.reduce((s, t) => s + t.recovery_count, 0),
+      total_alerts: list.reduce((s, t) => s + t.total_alerts, 0)
+    };
+
+    return success(res, { list, statistics: stats });
   } catch (err) {
     next(err);
   }

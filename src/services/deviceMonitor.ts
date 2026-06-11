@@ -254,3 +254,113 @@ export default {
   getAllDevicesHealth,
   getOfflineMinutes
 };
+
+function countDistinctDates(times: string[]): number {
+  const set = new Set<string>();
+  times.forEach(t => { if (t) set.add(t.substring(0, 10)); });
+  return set.size;
+}
+
+export function getDeviceHealthTrend(pointId: string, range: '24h' | '7d' = '24h'): any {
+  const point = get<any>(`
+    SELECT id, name, code, type, location, device_status,
+           last_report_time, last_recovery_time, district,
+           responsibility_area, person_in_charge
+    FROM monitoring_points WHERE id = ? AND status = 'active'
+  `, [pointId]);
+  if (!point) return null;
+
+  const now = Date.now();
+  const rangeMs = range === '24h' ? 24 * 60 * 60 * 1000 : 7 * 24 * 60 * 60 * 1000;
+  const startTime = new Date(now - rangeMs).toISOString().replace('T', ' ').substring(0, 19);
+
+  const waterReports = all<any>(`SELECT report_time FROM water_level_records WHERE point_id = ? AND report_time >= ?`, [pointId, startTime]);
+  const rainReports = all<any>(`SELECT report_time FROM rainfall_records WHERE point_id = ? AND report_time >= ?`, [pointId, startTime]);
+  const gateReports = all<any>(`SELECT report_time FROM gate_status_records WHERE point_id = ? AND report_time >= ?`, [pointId, startTime]);
+  const allReportTimes = [...waterReports, ...rainReports, ...gateReports].map(r => r.report_time).filter(Boolean);
+
+  const reportsPerHour: Record<string, number> = {};
+  allReportTimes.forEach(t => {
+    const key = t.substring(0, 13) + ':00:00';
+    reportsPerHour[key] = (reportsPerHour[key] || 0) + 1;
+  });
+
+  const distinctHoursWithReport = Object.keys(reportsPerHour).length;
+  const totalHours = range === '24h' ? 24 : 7 * 24;
+  const onlineRate = Math.min(100, Math.round((distinctHoursWithReport / totalHours) * 100));
+
+  const offlineAlerts = all<any>(`
+    SELECT created_at FROM alerts
+    WHERE point_id = ? AND alert_type = 'device_offline' AND created_at >= ?
+    ORDER BY created_at
+  `, [pointId, startTime]);
+
+  const offlineCount = offlineAlerts.length;
+
+  const recoveries = all<any>(`
+    SELECT ao.created_at FROM alert_operations ao
+    JOIN alerts a ON ao.alert_id = a.id
+    WHERE a.point_id = ? AND ao.operation_type = 'auto_recover' AND ao.created_at >= ?
+  `, [pointId, startTime]);
+  const recoveryCount = recoveries.length;
+
+  const alertTypeStatsRaw = all<any>(`
+    SELECT alert_type, alert_level, COUNT(*) as cnt
+    FROM alerts WHERE point_id = ? AND created_at >= ?
+    GROUP BY alert_type, alert_level
+    ORDER BY cnt DESC
+  `, [pointId, startTime]);
+
+  const alertByType: Record<string, { total: number; critical: number; warning: number }> = {};
+  alertTypeStatsRaw.forEach(row => {
+    if (!alertByType[row.alert_type]) {
+      alertByType[row.alert_type] = { total: 0, critical: 0, warning: 0 };
+    }
+    alertByType[row.alert_type].total += row.cnt;
+    if (row.alert_level === 'critical') alertByType[row.alert_type].critical += row.cnt;
+    if (row.alert_level === 'warning') alertByType[row.alert_type].warning += row.cnt;
+  });
+
+  let mostCommonAlert: { alert_type: string; count: number } | null = null;
+  if (alertTypeStatsRaw.length > 0) {
+    const agg: Record<string, number> = {};
+    alertTypeStatsRaw.forEach(r => { agg[r.alert_type] = (agg[r.alert_type] || 0) + r.cnt; });
+    const sorted = Object.entries(agg).sort((a, b) => b[1] - a[1]);
+    mostCommonAlert = { alert_type: sorted[0][0], count: sorted[0][1] };
+  }
+
+  const workOrders = all<any>(`
+    SELECT status, COUNT(*) as cnt FROM work_orders
+    WHERE point_id = ? AND created_at >= ? GROUP BY status
+  `, [pointId, startTime]);
+
+  return {
+    point_id: point.id,
+    point_name: point.name,
+    point_code: point.code,
+    point_type: point.type,
+    range,
+    district: point.district,
+    responsibility_area: point.responsibility_area,
+    person_in_charge: point.person_in_charge,
+    current_device_status: point.device_status,
+    last_report_time: point.last_report_time,
+    last_recovery_time: point.last_recovery_time,
+    online_rate: onlineRate,
+    hours_with_report: distinctHoursWithReport,
+    total_hours: totalHours,
+    offline_count: offlineCount,
+    recovery_count: recoveryCount,
+    total_alerts: alertTypeStatsRaw.reduce((s, r) => s + r.cnt, 0),
+    alerts_by_type: alertByType,
+    most_common_alert: mostCommonAlert,
+    work_order_summary: workOrders,
+    report_hourly_distribution: reportsPerHour
+  };
+}
+
+export function getAllDevicesHealthTrend(range: '24h' | '7d' = '24h'): any[] {
+  const points = all<any>(`SELECT id FROM monitoring_points WHERE status = 'active'`);
+  return points.map(p => getDeviceHealthTrend(p.id, range)).filter(Boolean);
+}
+
