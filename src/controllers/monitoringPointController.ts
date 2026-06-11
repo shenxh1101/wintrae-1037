@@ -1,0 +1,182 @@
+import { Request, Response, NextFunction } from 'express';
+import { get, all, run } from '../database/connection';
+import { success, paginate } from '../utils/response';
+import { generateId, buildWhereClause } from '../utils/common';
+import { AppError } from '../middlewares/errorHandler';
+
+export function getMonitoringPoints(req: Request, res: Response, next: NextFunction) {
+  try {
+    const { type, category, status, keyword, page = 1, pageSize = 20 } = req.query;
+    
+    let sql = 'SELECT * FROM monitoring_points WHERE 1=1';
+    const params: any[] = [];
+
+    if (type) {
+      sql += ' AND type = ?';
+      params.push(type);
+    }
+    if (category) {
+      sql += ' AND category = ?';
+      params.push(category);
+    }
+    if (status) {
+      sql += ' AND status = ?';
+      params.push(status);
+    }
+    if (keyword) {
+      sql += ' AND (name LIKE ? OR code LIKE ?)';
+      params.push(`%${keyword}%`, `%${keyword}%`);
+    }
+
+    const countSql = sql.replace('*', 'COUNT(*) as total');
+    const totalResult = get<any>(countSql, params);
+    const total = totalResult?.total || 0;
+
+    const offset = (Number(page) - 1) * Number(pageSize);
+    sql += ' ORDER BY created_at DESC LIMIT ? OFFSET ?';
+    params.push(Number(pageSize), offset);
+
+    const list = all(sql, params);
+    
+    return paginate(res, list, total);
+  } catch (err) {
+    next(err);
+  }
+}
+
+export function getMonitoringPoint(req: Request, res: Response, next: NextFunction) {
+  try {
+    const { id } = req.params;
+    const point = get('SELECT * FROM monitoring_points WHERE id = ?', [id]);
+    
+    if (!point) {
+      throw new AppError('监测点不存在', 404, 404);
+    }
+
+    return success(res, point);
+  } catch (err) {
+    next(err);
+  }
+}
+
+export function createMonitoringPoint(req: Request, res: Response, next: NextFunction) {
+  try {
+    const { 
+      name, code, type, category, location, longitude, latitude,
+      warning_water_level, critical_water_level, normal_water_level,
+      warning_rainfall, description
+    } = req.body;
+
+    if (!name || !code || !type) {
+      throw new AppError('名称、编码和类型不能为空', 400);
+    }
+
+    const existing = get('SELECT id FROM monitoring_points WHERE code = ?', [code]);
+    if (existing) {
+      throw new AppError('监测点编码已存在', 400);
+    }
+
+    const id = generateId();
+    run(`
+      INSERT INTO monitoring_points 
+        (id, name, code, type, category, location, longitude, latitude,
+         warning_water_level, critical_water_level, normal_water_level,
+         warning_rainfall, description)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `, [
+      id, name, code, type, category || 'medium', location || '',
+      longitude || null, latitude || null,
+      warning_water_level || null, critical_water_level || null,
+      normal_water_level || null, warning_rainfall || 50,
+      description || ''
+    ]);
+
+    const point = get('SELECT * FROM monitoring_points WHERE id = ?', [id]);
+    return success(res, point, '创建成功');
+  } catch (err) {
+    next(err);
+  }
+}
+
+export function updateMonitoringPoint(req: Request, res: Response, next: NextFunction) {
+  try {
+    const { id } = req.params;
+    const { 
+      name, type, category, location, longitude, latitude,
+      warning_water_level, critical_water_level, normal_water_level,
+      warning_rainfall, status, device_status, description
+    } = req.body;
+
+    const existing = get('SELECT id FROM monitoring_points WHERE id = ?', [id]);
+    if (!existing) {
+      throw new AppError('监测点不存在', 404, 404);
+    }
+
+    const fields: string[] = [];
+    const values: any[] = [];
+
+    const fieldMap: Record<string, any> = {
+      name, type, category, location, longitude, latitude,
+      warning_water_level, critical_water_level, normal_water_level,
+      warning_rainfall, status, device_status, description
+    };
+
+    for (const [key, value] of Object.entries(fieldMap)) {
+      if (value !== undefined) {
+        fields.push(`${key} = ?`);
+        values.push(value);
+      }
+    }
+
+    if (fields.length > 0) {
+      fields.push("updated_at = datetime('now', 'localtime')");
+      const sql = `UPDATE monitoring_points SET ${fields.join(', ')} WHERE id = ?`;
+      values.push(id);
+      run(sql, values);
+    }
+
+    const point = get('SELECT * FROM monitoring_points WHERE id = ?', [id]);
+    return success(res, point, '更新成功');
+  } catch (err) {
+    next(err);
+  }
+}
+
+export function deleteMonitoringPoint(req: Request, res: Response, next: NextFunction) {
+  try {
+    const { id } = req.params;
+    
+    const existing = get('SELECT id FROM monitoring_points WHERE id = ?', [id]);
+    if (!existing) {
+      throw new AppError('监测点不存在', 404, 404);
+    }
+
+    run('DELETE FROM monitoring_points WHERE id = ?', [id]);
+    return success(res, null, '删除成功');
+  } catch (err) {
+    next(err);
+  }
+}
+
+export function getDeviceStatus(req: Request, res: Response, next: NextFunction) {
+  try {
+    const { point_ids } = req.query;
+    
+    let sql = 'SELECT id, name, code, type, device_status, last_report_time FROM monitoring_points';
+    const params: any[] = [];
+
+    if (point_ids && typeof point_ids === 'string') {
+      const ids = point_ids.split(',');
+      const placeholders = ids.map(() => '?').join(',');
+      sql += ` WHERE id IN (${placeholders})`;
+      params.push(...ids);
+    }
+
+    sql += ' ORDER BY type, name';
+    const list = all(sql, params);
+    
+    return success(res, list);
+  } catch (err) {
+    next(err);
+  }
+}
