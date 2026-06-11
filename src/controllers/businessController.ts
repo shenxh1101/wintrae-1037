@@ -503,7 +503,7 @@ export function generateSmsContent(req: Request, res: Response, next: NextFuncti
 
 export function generateGroupBriefing(req: Request, res: Response, next: NextFunction) {
   try {
-    const { category } = req.body;
+    const { category, shift, include_handover } = req.body;
     const categories = category ? (Array.isArray(category) ? category : [category]) : ['critical_alert', 'long_offline', 'alert_overdue'];
 
     const alertTypeLabels: Record<string, string> = {
@@ -516,6 +516,27 @@ export function generateGroupBriefing(req: Request, res: Response, next: NextFun
       warning: '🟠 警告',
       info: '🟡 提示'
     };
+
+    const now = dayjs();
+    let shiftLabel = '';
+    let shiftStart: dayjs.Dayjs | null = null;
+    let shiftEnd: dayjs.Dayjs | null = null;
+    let prevShiftStart: dayjs.Dayjs | null = null;
+    let prevShiftEnd: dayjs.Dayjs | null = null;
+
+    if (shift === 'morning') {
+      shiftLabel = '早班';
+      shiftStart = now.hour(8).minute(0).second(0);
+      shiftEnd = now.hour(20).minute(0).second(0);
+      prevShiftStart = now.subtract(1, 'day').hour(20).minute(0).second(0);
+      prevShiftEnd = now.hour(8).minute(0).second(0);
+    } else if (shift === 'night') {
+      shiftLabel = '晚班';
+      shiftStart = now.hour(20).minute(0).second(0);
+      shiftEnd = now.add(1, 'day').hour(8).minute(0).second(0);
+      prevShiftStart = now.hour(8).minute(0).second(0);
+      prevShiftEnd = now.hour(20).minute(0).second(0);
+    }
 
     const items: any[] = [];
 
@@ -585,7 +606,7 @@ export function generateGroupBriefing(req: Request, res: Response, next: NextFun
     }
 
     if (categories.includes('alert_overdue')) {
-      const nowStr = dayjs().format('YYYY-MM-DD HH:mm:ss');
+      const nowStr = now.format('YYYY-MM-DD HH:mm:ss');
       const overdueAlerts = all<any>(`
         SELECT a.id, a.point_id, a.alert_type, a.alert_level, a.title, a.content, a.status,
                a.report_time, a.created_at, a.confirmed_by, a.assigned_to,
@@ -618,17 +639,103 @@ export function generateGroupBriefing(req: Request, res: Response, next: NextFun
       });
     }
 
+    let handover: any = null;
+    if (include_handover && shift && prevShiftStart && prevShiftEnd) {
+      const prevStartStr = prevShiftStart.format('YYYY-MM-DD HH:mm:ss');
+      const prevEndStr = prevShiftEnd.format('YYYY-MM-DD HH:mm:ss');
+
+      const handedAlerts = all<any>(`
+        SELECT a.id, a.point_id, a.alert_type, a.alert_level, a.title, a.status, a.created_at,
+               a.confirmed_by, a.assigned_to,
+               mp.name as point_name, mp.district, mp.responsibility_area, mp.person_in_charge
+        FROM alerts a
+        JOIN monitoring_points mp ON a.point_id = mp.id
+        WHERE a.created_at >= ? AND a.created_at <= ?
+          AND a.status IN ('pending', 'confirmed', 'assigned')
+        ORDER BY CASE a.alert_level WHEN 'critical' THEN 1 WHEN 'warning' THEN 2 ELSE 3 END, a.created_at DESC
+      `, [prevStartStr, prevEndStr]);
+
+      const handedOffline = all<any>(`
+        SELECT id, name, code, type, district, responsibility_area, person_in_charge,
+               last_report_time,
+               ROUND((JULIANDAY(?) - JULIANDAY(last_report_time)) * 1440) as offline_minutes
+        FROM monitoring_points
+        WHERE status = 'active' AND device_status = 'offline'
+          AND last_report_time <= ?
+        ORDER BY offline_minutes DESC
+      `, [now.format('YYYY-MM-DD HH:mm:ss'), prevEndStr]);
+
+      const handedWorkOrders = all<any>(`
+        SELECT wo.id, wo.title, wo.priority, wo.status, wo.assignee, wo.expected_finish_at, wo.created_at,
+               mp.name as point_name, mp.district, mp.responsibility_area
+        FROM work_orders wo
+        JOIN monitoring_points mp ON wo.point_id = mp.id
+        WHERE wo.created_at <= ?
+          AND wo.status NOT IN ('accepted', 'closed')
+        ORDER BY
+          CASE wo.priority WHEN 'urgent' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3 ELSE 4 END,
+          wo.created_at DESC
+      `, [prevEndStr]);
+
+      handover = {
+        from_shift: shift === 'morning' ? '晚班' : '早班',
+        to_shift: shiftLabel,
+        shift_period: `${prevStartStr} ~ ${prevEndStr}`,
+        pending_alerts: handedAlerts,
+        offline_devices: handedOffline,
+        open_work_orders: handedWorkOrders,
+        summary: {
+          pending_alerts_count: handedAlerts.length,
+          offline_devices_count: handedOffline.length,
+          open_work_orders_count: handedWorkOrders.length,
+          critical_alerts_count: handedAlerts.filter((a: any) => a.alert_level === 'critical').length
+        }
+      };
+    }
+
     const briefingParts: string[] = [];
     briefingParts.push(`═════════════════════════════`);
-    briefingParts.push(`📢 智慧水利值班群简报`);
-    briefingParts.push(`生成时间：${dayjs().format('YYYY-MM-DD HH:mm:ss')}`);
+    if (shift) {
+      briefingParts.push(`📢 智慧水利${shiftLabel}值班简报`);
+    } else {
+      briefingParts.push(`📢 智慧水利值班群简报`);
+    }
+    briefingParts.push(`生成时间：${now.format('YYYY-MM-DD HH:mm:ss')}`);
+    if (shift && shiftStart && shiftEnd) {
+      briefingParts.push(`本班时段：${shiftStart.format('YYYY-MM-DD HH:mm')} ~ ${shiftEnd.format('YYYY-MM-DD HH:mm')}`);
+    }
     briefingParts.push(`═════════════════════════════`);
     briefingParts.push(``);
+
+    if (handover) {
+      briefingParts.push(`📋 【交接班 - ${handover.from_shift}移交】`);
+      briefingParts.push(`交接班时段：${handover.shift_period}`);
+      if (handover.summary.pending_alerts_count > 0) {
+        briefingParts.push(`  ⚠️ 上一班遗留未闭环告警 ${handover.summary.pending_alerts_count} 条（其中紧急 ${handover.summary.critical_alerts_count} 条）`);
+        handover.pending_alerts.slice(0, 5).forEach((a: any, i: number) => {
+          briefingParts.push(`     ${i + 1}. [${a.alert_level === 'critical' ? '🔴' : '🟠'}] ${a.point_name} - ${a.title}`);
+          briefingParts.push(`        状态：${a.status}  负责人：${a.assigned_to || a.confirmed_by || '待指派'}`);
+        });
+        if (handover.pending_alerts.length > 5) {
+          briefingParts.push(`     ... 还有 ${handover.pending_alerts.length - 5} 条请查阅告警中心`);
+        }
+      } else {
+        briefingParts.push(`  ✅ 上一班无遗留未闭环告警`);
+      }
+      if (handover.summary.offline_devices_count > 0) {
+        briefingParts.push(`  📴 上一班遗留离线设备 ${handover.summary.offline_devices_count} 台`);
+      }
+      if (handover.summary.open_work_orders_count > 0) {
+        briefingParts.push(`  📝 上一班未完成工单 ${handover.summary.open_work_orders_count} 条`);
+      }
+      briefingParts.push(`  👉 请本班值班人员跟进上述事项，确保闭环`);
+      briefingParts.push(``);
+    }
 
     if (items.length === 0) {
       briefingParts.push(`✅ 当前无紧急告警、无长时间离线设备、无超时未闭环告警，系统运行平稳。`);
     } else {
-      briefingParts.push(`📊 本日重点关注事项（共 ${items.length} 项）：`);
+      briefingParts.push(`📊 重点关注事项（共 ${items.length} 项）：`);
       briefingParts.push(``);
       items.forEach((it, idx) => {
         briefingParts.push(`${idx + 1}. ${it.emoji} ${it.title}`);
@@ -643,14 +750,34 @@ export function generateGroupBriefing(req: Request, res: Response, next: NextFun
       briefingParts.push(`请相关负责人尽快响应并反馈处置进展，值班人员跟踪闭环。`);
     }
 
+    if (shift === 'morning') {
+      briefingParts.push(``);
+      briefingParts.push(`🌅 早班重点提示：`);
+      briefingParts.push(`  • 完成早间水情巡检，核对各站点数据上报情况`);
+      briefingParts.push(`  • 关注降雨趋势和水位变化，做好当日防汛研判`);
+      briefingParts.push(`  • 跟进夜班遗留事项，按优先级安排处置`);
+      briefingParts.push(`  • 上午 10:00 前完成值班日志初报`);
+    } else if (shift === 'night') {
+      briefingParts.push(``);
+      briefingParts.push(`🌙 晚班重点提示：`);
+      briefingParts.push(`  • 加强夜间巡查频次，重点关注高风险站点`);
+      briefingParts.push(`  • 夜间降雨易引发山洪，保持与气象部门联动`);
+      briefingParts.push(`  • 保持通讯畅通，遇紧急情况立即上报值班领导`);
+      briefingParts.push(`  • 次日 07:30 前整理夜班情况，准备早班交接`);
+    }
+
+    briefingParts.push(``);
     briefingParts.push(`═════════════════════════════`);
     const briefingText = briefingParts.join('\n');
 
     return success(res, {
-      generated_at: dayjs().format('YYYY-MM-DD HH:mm:ss'),
+      generated_at: now.format('YYYY-MM-DD HH:mm:ss'),
+      shift: shift || null,
+      shift_label: shiftLabel || null,
       categories,
       total_items: items.length,
       items,
+      handover,
       briefing_text: briefingText
     });
   } catch (err) {
@@ -977,6 +1104,99 @@ export function getDailyReport(req: Request, res: Response, next: NextFunction) 
       reportTextParts.push(`  • 各站点运行良好，继续按计划开展日常巡检`);
     }
 
+    const slaDayStart = targetDate + ' 00:00:00';
+    const slaDayEnd = targetDate + ' 23:59:59';
+
+    const dayWorkOrders = all<any>(`
+      SELECT wo.*, mp.name as point_name, mp.type as point_type, mp.district, mp.responsibility_area
+      FROM work_orders wo
+      JOIN monitoring_points mp ON wo.point_id = mp.id
+      WHERE wo.created_at >= ? AND wo.created_at <= ?
+    `, [slaDayStart, slaDayEnd]);
+
+    let slaSummary: any = null;
+    let slaRankingByAssignee: any[] = [];
+
+    if (dayWorkOrders.length > 0) {
+      const woIds = dayWorkOrders.map((w: any) => w.id);
+      let dayOps: any[] = [];
+      if (woIds.length > 0) {
+        const placeholders = woIds.map(() => '?').join(',');
+        dayOps = all<any>(
+          `SELECT * FROM work_order_operations WHERE work_order_id IN (${placeholders}) ORDER BY created_at`,
+          woIds
+        );
+      }
+      const opsByWo = new Map<string, any[]>();
+      dayOps.forEach((op: any) => {
+        if (!opsByWo.has(op.work_order_id)) opsByWo.set(op.work_order_id, []);
+        opsByWo.get(op.work_order_id)!.push(op);
+      });
+
+      const slaList = dayWorkOrders.map((wo: any) => {
+        const ops = opsByWo.get(wo.id) || [];
+        const assigns = ops.filter((o: any) => o.operation_type === 'assign');
+        const starts = ops.filter((o: any) => o.operation_type === 'start');
+        const resolves = ops.filter((o: any) => o.operation_type === 'resolve');
+        const firstAssign = assigns[0]?.created_at || wo.assigned_at || wo.created_at;
+        const firstStart = starts[0]?.created_at;
+        const firstResolve = resolves[0]?.created_at;
+        const respMin = firstStart && firstAssign
+          ? Math.max(0, Math.floor((new Date(firstStart).getTime() - new Date(firstAssign).getTime()) / 60000))
+          : null;
+        const handleMin = firstResolve && firstStart
+          ? Math.max(0, Math.floor((new Date(firstResolve).getTime() - new Date(firstStart).getTime()) / 60000))
+          : null;
+        const isOverdue = wo.expected_finish_at && firstResolve
+          ? new Date(wo.expected_finish_at).getTime() < new Date(firstResolve).getTime()
+          : false;
+        const isCompleted = ['accepted', 'closed'].includes(wo.status);
+        return {
+          id: wo.id, assignee: wo.assignee, point_id: wo.point_id, point_name: wo.point_name,
+          priority: wo.priority, status: wo.status,
+          response_minutes: respMin, handle_minutes: handleMin,
+          is_overdue: isOverdue, is_completed: isCompleted
+        };
+      });
+
+      const completedSla = slaList.filter((s: any) => s.is_completed);
+      const respVals = completedSla.filter((s: any) => s.response_minutes !== null).map((s: any) => s.response_minutes);
+      const handleVals = completedSla.filter((s: any) => s.handle_minutes !== null).map((s: any) => s.handle_minutes);
+      const avg = (arr: number[]) => arr.length > 0 ? Math.round(arr.reduce((a, b) => a + b, 0) / arr.length) : 0;
+
+      slaSummary = {
+        total: slaList.length,
+        completed: completedSla.length,
+        completion_rate: slaList.length > 0 ? Math.round((completedSla.length / slaList.length) * 100) : 0,
+        overdue_count: slaList.filter((s: any) => s.is_overdue).length,
+        overdue_rate: completedSla.length > 0
+          ? Math.round((slaList.filter((s: any) => s.is_overdue).length / completedSla.length) * 100) : 0,
+        avg_response_minutes: avg(respVals),
+        avg_handle_minutes: avg(handleVals)
+      };
+
+      const byAssignee = new Map<string, any[]>();
+      slaList.forEach((s: any) => {
+        const key = s.assignee || '未分配';
+        if (!byAssignee.has(key)) byAssignee.set(key, []);
+        byAssignee.get(key)!.push(s);
+      });
+      slaRankingByAssignee = Array.from(byAssignee.entries()).map(([name, items]) => {
+        const done = items.filter((s: any) => s.is_completed);
+        const rv = done.filter((s: any) => s.response_minutes !== null).map((s: any) => s.response_minutes);
+        const hv = done.filter((s: any) => s.handle_minutes !== null).map((s: any) => s.handle_minutes);
+        return {
+          assignee: name,
+          total: items.length,
+          completed: done.length,
+          completion_rate: items.length > 0 ? Math.round((done.length / items.length) * 100) : 0,
+          overdue_count: items.filter((s: any) => s.is_overdue).length,
+          avg_response_minutes: avg(rv),
+          avg_handle_minutes: avg(hv)
+        };
+      }).sort((a, b) => b.completed - a.completed || a.avg_response_minutes - b.avg_response_minutes);
+    }
+
     const reportText = reportTextParts.join('\n');
 
     return success(res, {
@@ -989,6 +1209,8 @@ export function getDailyReport(req: Request, res: Response, next: NextFunction) 
       pending_alerts_detail: pendingAlertsDetail,
       overdue_work_orders: overdueWorkOrders,
       work_order_statistics: { total_overdue: overdueWorkOrders.length },
+      sla_summary: slaSummary,
+      sla_ranking_by_assignee: slaRankingByAssignee,
       point_reports: pointReports,
       alert_statistics: alertStats,
       inspection_count: inspectionCount.cnt || 0,
@@ -1349,6 +1571,120 @@ export function getMonthlyReport(req: Request, res: Response, next: NextFunction
       reportTextParts.push(`  • 本月运行良好，继续保持常态化运维管理`);
     }
 
+    const monthSlaStart = startDate + ' 00:00:00';
+    const monthSlaEnd = endDate + ' 23:59:59';
+
+    const monthWorkOrders = all<any>(`
+      SELECT wo.*, mp.name as point_name, mp.type as point_type, mp.district, mp.responsibility_area
+      FROM work_orders wo
+      JOIN monitoring_points mp ON wo.point_id = mp.id
+      WHERE wo.created_at >= ? AND wo.created_at <= ?
+    `, [monthSlaStart, monthSlaEnd]);
+
+    let monthSlaSummary: any = null;
+    let monthSlaRankingByPoint: any[] = [];
+    let monthSlaRankingByAssignee: any[] = [];
+
+    if (monthWorkOrders.length > 0) {
+      const mWoIds = monthWorkOrders.map((w: any) => w.id);
+      let mOps: any[] = [];
+      if (mWoIds.length > 0) {
+        const ph = mWoIds.map(() => '?').join(',');
+        mOps = all<any>(`SELECT * FROM work_order_operations WHERE work_order_id IN (${ph}) ORDER BY created_at`, mWoIds);
+      }
+      const mOpsByWo = new Map<string, any[]>();
+      mOps.forEach((op: any) => {
+        if (!mOpsByWo.has(op.work_order_id)) mOpsByWo.set(op.work_order_id, []);
+        mOpsByWo.get(op.work_order_id)!.push(op);
+      });
+
+      const mSlaList = monthWorkOrders.map((wo: any) => {
+        const ops = mOpsByWo.get(wo.id) || [];
+        const assigns = ops.filter((o: any) => o.operation_type === 'assign');
+        const starts = ops.filter((o: any) => o.operation_type === 'start');
+        const resolves = ops.filter((o: any) => o.operation_type === 'resolve');
+        const firstAssign = assigns[0]?.created_at || wo.assigned_at || wo.created_at;
+        const firstStart = starts[0]?.created_at;
+        const firstResolve = resolves[0]?.created_at;
+        const respMin = firstStart && firstAssign
+          ? Math.max(0, Math.floor((new Date(firstStart).getTime() - new Date(firstAssign).getTime()) / 60000))
+          : null;
+        const handleMin = firstResolve && firstStart
+          ? Math.max(0, Math.floor((new Date(firstResolve).getTime() - new Date(firstStart).getTime()) / 60000))
+          : null;
+        const isOverdue = wo.expected_finish_at && firstResolve
+          ? new Date(wo.expected_finish_at).getTime() < new Date(firstResolve).getTime()
+          : false;
+        const isCompleted = ['accepted', 'closed'].includes(wo.status);
+        return {
+          id: wo.id, assignee: wo.assignee, point_id: wo.point_id, point_name: wo.point_name,
+          point_type: wo.point_type, district: wo.district, responsibility_area: wo.responsibility_area,
+          priority: wo.priority, status: wo.status,
+          response_minutes: respMin, handle_minutes: handleMin,
+          is_overdue: isOverdue, is_completed: isCompleted
+        };
+      });
+
+      const completedM = mSlaList.filter((s: any) => s.is_completed);
+      const respV = completedM.filter((s: any) => s.response_minutes !== null).map((s: any) => s.response_minutes);
+      const handleV = completedM.filter((s: any) => s.handle_minutes !== null).map((s: any) => s.handle_minutes);
+      const avg = (arr: number[]) => arr.length > 0 ? Math.round(arr.reduce((a, b) => a + b, 0) / arr.length) : 0;
+
+      monthSlaSummary = {
+        total: mSlaList.length,
+        completed: completedM.length,
+        completion_rate: mSlaList.length > 0 ? Math.round((completedM.length / mSlaList.length) * 100) : 0,
+        overdue_count: mSlaList.filter((s: any) => s.is_overdue).length,
+        overdue_rate: completedM.length > 0
+          ? Math.round((mSlaList.filter((s: any) => s.is_overdue).length / completedM.length) * 100) : 0,
+        avg_response_minutes: avg(respV),
+        avg_handle_minutes: avg(handleV)
+      };
+
+      const byPoint = new Map<string, any[]>();
+      mSlaList.forEach((s: any) => {
+        const key = s.point_id + '|' + s.point_name;
+        if (!byPoint.has(key)) byPoint.set(key, []);
+        byPoint.get(key)!.push(s);
+      });
+      monthSlaRankingByPoint = Array.from(byPoint.entries()).map(([key, items]) => {
+        const [pid, pname] = key.split('|');
+        const done = items.filter((s: any) => s.is_completed);
+        const rv = done.filter((s: any) => s.response_minutes !== null).map((s: any) => s.response_minutes);
+        const hv = done.filter((s: any) => s.handle_minutes !== null).map((s: any) => s.handle_minutes);
+        return {
+          point_id: pid, point_name: pname,
+          total: items.length,
+          completed: done.length,
+          completion_rate: items.length > 0 ? Math.round((done.length / items.length) * 100) : 0,
+          overdue_count: items.filter((s: any) => s.is_overdue).length,
+          avg_response_minutes: avg(rv),
+          avg_handle_minutes: avg(hv)
+        };
+      }).sort((a, b) => b.overdue_count - a.overdue_count || b.total - a.total);
+
+      const byAssignee = new Map<string, any[]>();
+      mSlaList.forEach((s: any) => {
+        const key = s.assignee || '未分配';
+        if (!byAssignee.has(key)) byAssignee.set(key, []);
+        byAssignee.get(key)!.push(s);
+      });
+      monthSlaRankingByAssignee = Array.from(byAssignee.entries()).map(([name, items]) => {
+        const done = items.filter((s: any) => s.is_completed);
+        const rv = done.filter((s: any) => s.response_minutes !== null).map((s: any) => s.response_minutes);
+        const hv = done.filter((s: any) => s.handle_minutes !== null).map((s: any) => s.handle_minutes);
+        return {
+          assignee: name,
+          total: items.length,
+          completed: done.length,
+          completion_rate: items.length > 0 ? Math.round((done.length / items.length) * 100) : 0,
+          overdue_count: items.filter((s: any) => s.is_overdue).length,
+          avg_response_minutes: avg(rv),
+          avg_handle_minutes: avg(hv)
+        };
+      }).sort((a, b) => b.completed - a.completed || a.avg_response_minutes - b.avg_response_minutes);
+    }
+
     const reportText = reportTextParts.join('\n');
 
     return success(res, {
@@ -1365,6 +1701,9 @@ export function getMonthlyReport(req: Request, res: Response, next: NextFunction
       pending_alerts_detail: pendingAlertsDetail,
       overdue_work_orders: overdueWorkOrders,
       work_order_statistics: { total_overdue: overdueWorkOrders.length },
+      sla_summary: monthSlaSummary,
+      sla_ranking_by_point: monthSlaRankingByPoint,
+      sla_ranking_by_assignee: monthSlaRankingByAssignee,
       points,
       daily_water_stats: dailyWaterStats,
       daily_alert_stats: alertStats,

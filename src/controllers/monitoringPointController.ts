@@ -3,14 +3,20 @@ import { get, all, run } from '../database/connection';
 import { success, paginate } from '../utils/response';
 import { generateId, buildWhereClause } from '../utils/common';
 import { AppError } from '../middlewares/errorHandler';
-import { getDeviceHealth, getAllDevicesHealth, getDeviceHealthTrend, getAllDevicesHealthTrend } from '../services/deviceMonitor';
+import { getDeviceHealth, getAllDevicesHealth, getDeviceHealthTrend, getAllDevicesHealthTrend, getDeviceHealthPrediction, getHighRiskDevices } from '../services/deviceMonitor';
 
 export function getMonitoringPoints(req: Request, res: Response, next: NextFunction) {
   try {
-    const { type, category, status, keyword, page = 1, pageSize = 20 } = req.query;
+    const { type, category, status, keyword, is_drill, page = 1, pageSize = 20 } = req.query;
     
     let sql = 'SELECT * FROM monitoring_points WHERE 1=1';
     const params: any[] = [];
+
+    if (is_drill === undefined || is_drill === 'false' || is_drill === '0') {
+      sql += ' AND is_drill = 0';
+    } else if (is_drill === 'true' || is_drill === '1') {
+      sql += ' AND is_drill = 1';
+    }
 
     if (type) {
       sql += ' AND type = ?';
@@ -277,6 +283,37 @@ export function getAllDeviceHealthTrendStatus(req: Request, res: Response, next:
       total_offline_count: list.reduce((s, t) => s + t.offline_count, 0),
       total_recovery_count: list.reduce((s, t) => s + t.recovery_count, 0),
       total_alerts: list.reduce((s, t) => s + t.total_alerts, 0)
+    };
+
+    return success(res, { list, statistics: stats });
+  } catch (err) {
+    next(err);
+  }
+}
+
+export function getDeviceHealthPredictionStatus(req: Request, res: Response, next: NextFunction) {
+  try {
+    const { id } = req.params;
+    const prediction = getDeviceHealthPrediction(id);
+    if (!prediction) throw new AppError('监测点不存在', 404, 404);
+    return success(res, prediction);
+  } catch (err) {
+    next(err);
+  }
+}
+
+export function getHighRiskDevicesList(req: Request, res: Response, next: NextFunction) {
+  try {
+    const { risk_level, type } = req.query;
+    let list = getHighRiskDevices(risk_level as string);
+    if (type) list = list.filter((p: any) => p.point_type === type);
+
+    const stats = {
+      total: list.length,
+      critical: list.filter((p: any) => p.risk_level === 'critical').length,
+      high: list.filter((p: any) => p.risk_level === 'high').length,
+      medium: list.filter((p: any) => p.risk_level === 'medium').length,
+      low: list.filter((p: any) => p.risk_level === 'low').length
     };
 
     return success(res, { list, statistics: stats });

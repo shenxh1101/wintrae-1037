@@ -337,3 +337,166 @@ export function getWorkOrderStatistics(req: Request, res: Response, next: NextFu
     next(err);
   }
 }
+
+function computeWorkOrderSla(wo: any, ops: any[]) {
+  const opsSorted = [...ops].sort((a: any, b: any) =>
+    dayjs(a.created_at).valueOf() - dayjs(b.created_at).valueOf());
+  const opMap = new Map<string, any[]>();
+  opsSorted.forEach((op: any) => {
+    if (!opMap.has(op.operation_type)) opMap.set(op.operation_type, []);
+    opMap.get(op.operation_type)!.push(op);
+  });
+
+  const assigns = opMap.get('assign') || [];
+  const starts = opMap.get('start') || [];
+  const resolves = opMap.get('resolve') || [];
+  const accepts = opMap.get('accept') || [];
+
+  const firstAssign = assigns[0]?.created_at || wo.assigned_at || wo.created_at;
+  const firstStart = starts[0]?.created_at;
+  const firstResolve = resolves[0]?.created_at;
+  const lastAccept = accepts[accepts.length - 1]?.created_at;
+  const finishTime = wo.actual_finish_at || firstResolve || lastAccept;
+
+  const responseMinutes = firstStart && firstAssign
+    ? Math.max(0, dayjs(firstStart).diff(dayjs(firstAssign), 'minute'))
+    : null;
+
+  const handleMinutes = firstResolve && firstStart
+    ? Math.max(0, dayjs(firstResolve).diff(dayjs(firstStart), 'minute'))
+    : null;
+
+  const totalMinutes = finishTime
+    ? Math.max(0, dayjs(finishTime).diff(dayjs(wo.created_at), 'minute'))
+    : null;
+
+  const isOverdue = wo.expected_finish_at
+    ? dayjs(wo.expected_finish_at).isBefore(dayjs(finishTime || undefined))
+    : false;
+
+  const reworkCount = accepts.filter((a: any) => a.remark?.includes('不通过') || a.remark?.includes('重新')).length
+    + (starts.length > 1 ? starts.length - 1 : 0);
+
+  const isCompleted = ['accepted', 'closed'].includes(wo.status);
+
+  return {
+    work_order_id: wo.id,
+    priority: wo.priority,
+    status: wo.status,
+    assignee: wo.assignee,
+    point_id: wo.point_id,
+    created_at: wo.created_at,
+    expected_finish_at: wo.expected_finish_at,
+    actual_finish_at: finishTime,
+    response_minutes: responseMinutes,
+    handle_minutes: handleMinutes,
+    total_minutes: totalMinutes,
+    is_overdue: isOverdue,
+    rework_count: reworkCount,
+    is_completed: isCompleted
+  };
+}
+
+export function getWorkOrderSla(req: Request, res: Response, next: NextFunction) {
+  try {
+    const { point_id, district, responsibility_area, assignee, priority, start_time, end_time, group_by } = req.query;
+
+    let baseSQL = `
+      SELECT wo.*, mp.district, mp.responsibility_area, mp.name as point_name, mp.type as point_type, mp.person_in_charge
+      FROM work_orders wo
+      JOIN monitoring_points mp ON wo.point_id = mp.id
+      WHERE 1=1
+    `;
+    const params: any[] = [];
+    if (point_id) { baseSQL += ' AND wo.point_id = ?'; params.push(point_id); }
+    if (district) { baseSQL += ' AND mp.district = ?'; params.push(district); }
+    if (responsibility_area) { baseSQL += ' AND mp.responsibility_area = ?'; params.push(responsibility_area); }
+    if (assignee) { baseSQL += ' AND wo.assignee = ?'; params.push(assignee); }
+    if (priority) { baseSQL += ' AND wo.priority = ?'; params.push(priority); }
+    if (start_time) { baseSQL += ' AND wo.created_at >= ?'; params.push(start_time); }
+    if (end_time) { baseSQL += ' AND wo.created_at <= ?'; params.push(end_time); }
+
+    const workOrders = all<any>(baseSQL, params);
+    const woIds = workOrders.map((w: any) => w.id);
+
+    let allOps: any[] = [];
+    if (woIds.length > 0) {
+      const placeholders = woIds.map(() => '?').join(',');
+      allOps = all<any>(
+        `SELECT * FROM work_order_operations WHERE work_order_id IN (${placeholders})`,
+        woIds
+      );
+    }
+    const opsByWoId = new Map<string, any[]>();
+    allOps.forEach((op: any) => {
+      if (!opsByWoId.has(op.work_order_id)) opsByWoId.set(op.work_order_id, []);
+      opsByWoId.get(op.work_order_id)!.push(op);
+    });
+
+    const slaList = workOrders.map((wo: any) =>
+      computeWorkOrderSla(wo, opsByWoId.get(wo.id) || []));
+
+    if (!group_by) {
+      const completed = slaList.filter(s => s.is_completed);
+      const avg = (arr: (number | null)[]) => {
+        const valid = arr.filter(v => v !== null) as number[];
+        return valid.length > 0 ? Math.round(valid.reduce((a, b) => a + b, 0) / valid.length) : 0;
+      };
+      const summary = {
+        total: slaList.length,
+        completed: completed.length,
+        completion_rate: slaList.length > 0
+          ? Math.round((completed.length / slaList.length) * 100) : 0,
+        overdue_count: slaList.filter(s => s.is_overdue).length,
+        overdue_rate: completed.length > 0
+          ? Math.round((slaList.filter(s => s.is_overdue).length / completed.length) * 100) : 0,
+        avg_response_minutes: avg(slaList.map(s => s.response_minutes)),
+        avg_handle_minutes: avg(slaList.map(s => s.handle_minutes)),
+        avg_total_minutes: avg(slaList.map(s => s.total_minutes)),
+        total_rework_count: slaList.reduce((sum, s) => sum + s.rework_count, 0)
+      };
+      return success(res, { summary, sla_list: slaList });
+    }
+
+    const groupKey = group_by as string;
+    const groups = new Map<string, any[]>();
+    slaList.forEach(sla => {
+      const wo = workOrders.find((w: any) => w.id === sla.work_order_id);
+      let key = '';
+      if (groupKey === 'point') key = wo.point_id + '|' + wo.point_name;
+      else if (groupKey === 'district') key = wo.district || '未设置';
+      else if (groupKey === 'area') key = wo.responsibility_area || '未设置';
+      else if (groupKey === 'assignee') key = wo.assignee || '未分配';
+      else if (groupKey === 'priority') key = sla.priority;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key)!.push(sla);
+    });
+
+    const avg = (arr: (number | null)[]) => {
+      const valid = arr.filter(v => v !== null) as number[];
+      return valid.length > 0 ? Math.round(valid.reduce((a, b) => a + b, 0) / valid.length) : 0;
+    };
+
+    const ranked = Array.from(groups.entries()).map(([key, items]) => {
+      const completed = items.filter(s => s.is_completed);
+      const [id, name] = key.split('|');
+      return {
+        group_key: groupKey === 'point' ? id : key,
+        group_name: groupKey === 'point' ? name : key,
+        total: items.length,
+        completed: completed.length,
+        completion_rate: items.length > 0 ? Math.round((completed.length / items.length) * 100) : 0,
+        overdue_count: items.filter(s => s.is_overdue).length,
+        overdue_rate: completed.length > 0 ? Math.round((items.filter(s => s.is_overdue).length / completed.length) * 100) : 0,
+        avg_response_minutes: avg(items.map(s => s.response_minutes)),
+        avg_handle_minutes: avg(items.map(s => s.handle_minutes)),
+        avg_total_minutes: avg(items.map(s => s.total_minutes)),
+        total_rework_count: items.reduce((sum, s) => sum + s.rework_count, 0)
+      };
+    }).sort((a, b) => b.overdue_rate - a.overdue_rate || b.total - a.total);
+
+    return success(res, { group_by: groupKey, ranked_groups: ranked });
+  } catch (err) {
+    next(err);
+  }
+}

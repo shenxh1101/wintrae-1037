@@ -22,6 +22,7 @@ export async function initDatabase() {
       device_status TEXT DEFAULT 'offline',
       last_report_time TEXT,
       description TEXT,
+      is_drill INTEGER DEFAULT 0,
       created_at TEXT DEFAULT (datetime('now', 'localtime')),
       updated_at TEXT DEFAULT (datetime('now', 'localtime'))
     );
@@ -201,7 +202,8 @@ export async function initDatabase() {
     `ALTER TABLE monitoring_points ADD COLUMN responsibility_area TEXT`,
     `ALTER TABLE monitoring_points ADD COLUMN person_in_charge TEXT`,
     `ALTER TABLE monitoring_points ADD COLUMN contact_phone TEXT`,
-    `ALTER TABLE alerts ADD COLUMN work_order_id TEXT`
+    `ALTER TABLE alerts ADD COLUMN work_order_id TEXT`,
+    `ALTER TABLE monitoring_points ADD COLUMN is_drill INTEGER DEFAULT 0`
   ];
   for (const sql of migrationSQLs) {
     try {

@@ -364,3 +364,172 @@ export function getAllDevicesHealthTrend(range: '24h' | '7d' = '24h'): any[] {
   return points.map(p => getDeviceHealthTrend(p.id, range)).filter(Boolean);
 }
 
+function calcAvgRecoveryMinutes(pointId: string, days: number): number | null {
+  const rangeStart = new Date(Date.now() - days * 24 * 3600 * 1000)
+    .toISOString().replace('T', ' ').substring(0, 19);
+
+  const recoveries = all<any>(`
+    SELECT ao.alert_id, ao.created_at as recover_time
+    FROM alert_operations ao
+    JOIN alerts a ON ao.alert_id = a.id
+    WHERE a.point_id = ? AND ao.operation_type = 'auto_recover' AND ao.created_at >= ?
+    ORDER BY ao.created_at DESC
+  `, [pointId, rangeStart]);
+
+  if (recoveries.length === 0) return null;
+
+  let totalMin = 0;
+  let count = 0;
+  for (const r of recoveries) {
+    const offlineAlert = get<any>(`SELECT created_at FROM alerts WHERE id = ?`, [r.alert_id]);
+    if (offlineAlert) {
+      totalMin += Math.max(0,
+        Math.floor((new Date(r.recover_time).getTime() - new Date(offlineAlert.created_at).getTime()) / 60000));
+      count++;
+    }
+  }
+  return count > 0 ? Math.round(totalMin / count) : null;
+}
+
+export function getDeviceHealthPrediction(pointId: string): any {
+  const point = get<any>(`
+    SELECT id, name, code, type, location, device_status, last_report_time,
+           last_recovery_time, district, responsibility_area, person_in_charge, contact_phone
+    FROM monitoring_points WHERE id = ? AND status = 'active'
+  `, [pointId]);
+  if (!point) return null;
+
+  const trend7d = getDeviceHealthTrend(pointId, '7d');
+  const trend24h = getDeviceHealthTrend(pointId, '24h');
+
+  const offlineCount7d = trend7d?.offline_count || 0;
+  const offlineCount24h = trend24h?.offline_count || 0;
+  const avgRecoveryMin = calcAvgRecoveryMinutes(pointId, 7);
+
+  const alerts7d = trend7d?.total_alerts || 0;
+  const alerts24h = trend24h?.total_alerts || 0;
+  const avgDailyAlert = alerts7d / 7;
+  const alertTrendRatio = avgDailyAlert > 0 ? alerts24h / avgDailyAlert : (alerts24h > 0 ? 3 : 1);
+
+  let riskScore = 100;
+
+  if (point.device_status === 'offline') riskScore -= 30;
+
+  if (offlineCount7d >= 3) riskScore -= 25;
+  else if (offlineCount7d >= 2) riskScore -= 15;
+  else if (offlineCount7d >= 1) riskScore -= 8;
+
+  if (avgRecoveryMin !== null) {
+    if (avgRecoveryMin >= 120) riskScore -= 20;
+    else if (avgRecoveryMin >= 60) riskScore -= 12;
+    else if (avgRecoveryMin >= 30) riskScore -= 6;
+  }
+
+  if (alertTrendRatio >= 2) riskScore -= 15;
+  else if (alertTrendRatio >= 1.5) riskScore -= 8;
+  else if (alertTrendRatio >= 1.2) riskScore -= 4;
+
+  if (trend24h?.online_rate !== undefined) {
+    if (trend24h.online_rate < 60) riskScore -= 20;
+    else if (trend24h.online_rate < 80) riskScore -= 10;
+    else if (trend24h.online_rate < 95) riskScore -= 5;
+  }
+
+  const openAlerts = all<any>(`
+    SELECT alert_level, COUNT(*) as cnt
+    FROM alerts
+    WHERE point_id = ? AND status IN ('pending', 'confirmed', 'assigned')
+    GROUP BY alert_level
+  `, [pointId]);
+  const criticalOpen = openAlerts.find((a: any) => a.alert_level === 'critical')?.cnt || 0;
+  const warningOpen = openAlerts.find((a: any) => a.alert_level === 'warning')?.cnt || 0;
+  if (criticalOpen > 0) riskScore -= 25;
+  if (warningOpen > 0) riskScore -= 10;
+
+  riskScore = Math.max(0, Math.min(100, riskScore));
+
+  let riskLevel = 'low';
+  let riskLabel = '低风险';
+  let suggestedInspection = '';
+  let predictionText = '';
+
+  if (riskScore <= 30) {
+    riskLevel = 'critical';
+    riskLabel = '极高风险';
+    suggestedInspection = '立即安排现场巡检，24小时内完成';
+    predictionText = '设备状态严重恶化，频繁离线或存在紧急未处置告警，极可能发生影响防汛安全的重大故障，请立即组织现场排查并启动应急预案。';
+  } else if (riskScore <= 50) {
+    riskLevel = 'high';
+    riskLabel = '高风险';
+    suggestedInspection = '3天内安排重点巡检';
+    predictionText = '设备存在较明显劣化趋势，离线频次或告警数量持续上升，建议近期安排专项巡检，重点检查供电、网络连接和传感器稳定性。';
+  } else if (riskScore <= 75) {
+    riskLevel = 'medium';
+    riskLabel = '中风险';
+    suggestedInspection = '7天内安排常规巡检';
+    predictionText = '设备整体运行基本稳定，但存在个别异常波动，建议按计划纳入下一轮常规巡检范围。';
+  } else {
+    riskLevel = 'low';
+    riskLabel = '低风险';
+    suggestedInspection = '14天内例行巡检';
+    predictionText = '设备运行状态良好，数据上报稳定，告警频次低，按常态化运维即可。';
+  }
+
+  const riskFactors: string[] = [];
+  if (point.device_status === 'offline') riskFactors.push('当前设备离线');
+  if (offlineCount7d >= 3) riskFactors.push('近7天离线频繁（≥3次）');
+  if (avgRecoveryMin !== null && avgRecoveryMin >= 60) riskFactors.push(`平均恢复耗时较长（约${avgRecoveryMin}分钟）`);
+  if (alertTrendRatio >= 1.5) riskFactors.push(`告警呈上升趋势（近24h为日均${alertTrendRatio.toFixed(1)}倍）`);
+  if (criticalOpen > 0) riskFactors.push(`存在${criticalOpen}条紧急未闭环告警`);
+  if (warningOpen > 0) riskFactors.push(`存在${warningOpen}条警告未闭环告警`);
+  if (trend24h?.online_rate !== undefined && trend24h.online_rate < 90)
+    riskFactors.push(`近24h在线率偏低（${trend24h.online_rate}%）`);
+
+  return {
+    point_id: point.id,
+    point_name: point.name,
+    point_code: point.code,
+    point_type: point.type,
+    district: point.district,
+    responsibility_area: point.responsibility_area,
+    person_in_charge: point.person_in_charge,
+    contact_phone: point.contact_phone,
+    risk_score: riskScore,
+    risk_level: riskLevel,
+    risk_label: riskLabel,
+    risk_factors: riskFactors,
+    suggested_inspection: suggestedInspection,
+    prediction_text: predictionText,
+    metrics: {
+      offline_count_24h: offlineCount24h,
+      offline_count_7d: offlineCount7d,
+      avg_recovery_minutes: avgRecoveryMin,
+      alerts_24h: alerts24h,
+      alerts_7d: alerts7d,
+      alert_trend_ratio: Math.round(alertTrendRatio * 100) / 100,
+      online_rate_24h: trend24h?.online_rate ?? null,
+      online_rate_7d: trend7d?.online_rate ?? null,
+      open_critical_alerts: criticalOpen,
+      open_warning_alerts: warningOpen,
+      current_device_status: point.device_status
+    },
+    most_common_alert: trend7d?.most_common_alert || null
+  };
+}
+
+export function getHighRiskDevices(minRiskLevel?: string): any[] {
+  const points = all<any>(`SELECT id FROM monitoring_points WHERE status = 'active'`);
+  const predictions = points.map((p: any) => getDeviceHealthPrediction(p.id)).filter(Boolean);
+
+  const levelOrder: Record<string, number> = { critical: 0, high: 1, medium: 2, low: 3 };
+  predictions.sort((a: any, b: any) => levelOrder[a.risk_level] - levelOrder[b.risk_level] || a.risk_score - b.risk_score);
+
+  if (minRiskLevel) {
+    const threshold = levelOrder[minRiskLevel];
+    if (threshold !== undefined) {
+      return predictions.filter((p: any) => levelOrder[p.risk_level] <= threshold);
+    }
+  }
+  return predictions;
+}
+

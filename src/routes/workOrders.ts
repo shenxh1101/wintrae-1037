@@ -9,7 +9,8 @@ import {
   resolveWorkOrder,
   acceptWorkOrder,
   closeWorkOrder,
-  getWorkOrderStatistics
+  getWorkOrderStatistics,
+  getWorkOrderSla
 } from '../controllers/workOrderController';
 
 const router = Router();
@@ -17,6 +18,7 @@ const router = Router();
 router.post('/', createWorkOrder);
 router.get('/', getWorkOrders);
 router.get('/statistics', getWorkOrderStatistics);
+router.get('/sla', getWorkOrderSla);
 router.get('/:id', getWorkOrder);
 router.put('/:id', updateWorkOrder);
 router.post('/:id/assign', assignWorkOrder);
