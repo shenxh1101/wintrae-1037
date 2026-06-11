@@ -5,13 +5,17 @@ import {
   createMonitoringPoint,
   updateMonitoringPoint,
   deleteMonitoringPoint,
-  getDeviceStatus
+  getDeviceStatus,
+  getDeviceHealthStatus,
+  getAllDeviceHealthStatus
 } from '../controllers/monitoringPointController';
 
 const router = Router();
 
 router.get('/', getMonitoringPoints);
 router.get('/device-status', getDeviceStatus);
+router.get('/device-health', getAllDeviceHealthStatus);
+router.get('/:id/device-health', getDeviceHealthStatus);
 router.get('/:id', getMonitoringPoint);
 router.post('/', createMonitoringPoint);
 router.put('/:id', updateMonitoringPoint);

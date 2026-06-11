@@ -37,7 +37,7 @@ export function reportRainfall(req: Request, res: Response, next: NextFunction) 
       reportTime, device_code || null
     ]);
 
-    updateDeviceOnline(point_id);
+    updateDeviceOnline(point_id, reportTime);
 
     if (rainfall_1h !== undefined && rainfall_1h !== null) {
       processRainfallAlert(point_id, rainfall_1h);

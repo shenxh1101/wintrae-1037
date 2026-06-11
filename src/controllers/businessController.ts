@@ -595,10 +595,133 @@ export function getDailyReport(req: Request, res: Response, next: NextFunction) 
 
     const summary = summaryParts.join('。');
 
+    const pendingAlertsDetail = all<any>(`
+      SELECT a.id, a.title, a.alert_type, a.alert_level, a.status,
+             a.report_time, a.created_at,
+             mp.name as point_name, mp.code as point_code, mp.type as point_type,
+             a.confirmed_by, a.assigned_to
+      FROM alerts a
+      JOIN monitoring_points mp ON a.point_id = mp.id
+      WHERE a.status IN ('pending', 'confirmed', 'assigned')
+      ORDER BY 
+        CASE a.alert_level WHEN 'critical' THEN 1 WHEN 'warning' THEN 2 ELSE 3 END,
+        a.created_at DESC
+    `);
+
+    const alertTypeLabels: Record<string, string> = {
+      water_level: '水位超限',
+      rainfall: '雨量突增',
+      device_offline: '设备离线'
+    };
+
+    const alertLevelLabels: Record<string, string> = {
+      critical: '紧急',
+      warning: '预警'
+    };
+
+    const statusLabels: Record<string, string> = {
+      pending: '待确认',
+      confirmed: '已确认',
+      assigned: '已转派'
+    };
+
+    const groupedRiskByType: Record<string, any> = {};
+    ['river', 'reservoir', 'pumping_station'].forEach(type => {
+      groupedRiskByType[type] = {
+        type_name: typeLabels[type],
+        over_warning: [...overWarningPoints, ...overCriticalPoints].filter(p => p.type === type),
+        offline: offlinePoints.filter(p => p.type === type),
+        pending_alerts: pendingAlertsDetail.filter(a => a.point_type === type),
+        rainfall_points: pointReports.filter(p => p.type === type && p.rainfall && p.rainfall.total_rainfall > 0)
+      };
+    });
+
+    const reportTextParts: string[] = [];
+    reportTextParts.push(`┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓`);
+    reportTextParts.push(`┃      ${targetDate} 智慧水利日报汇报         ┃`);
+    reportTextParts.push(`┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛`);
+    reportTextParts.push('');
+    reportTextParts.push(`【总体情况】`);
+    reportTextParts.push(`  • 在线监测点：${(points as any[]).length - offlinePoints.length}/${(points as any[]).length} 个`);
+    reportTextParts.push(`  • 超警站点：${overWarningPoints.length + overCriticalPoints.length} 个（紧急${overCriticalPoints.length}个，预警${overWarningPoints.length}个）`);
+    reportTextParts.push(`  • 累计降雨：${totalRainfall.toFixed(1)} 毫米`);
+    reportTextParts.push(`  • 今日告警：${alertStats.total || 0} 条，已处理${alertStats.closed_alerts || 0}条，待闭环${pendingAlerts}条`);
+    reportTextParts.push(`  • 人工巡查：${inspectionCount.cnt || 0} 次`);
+    reportTextParts.push('');
+
+    ['river', 'reservoir', 'pumping_station'].forEach(type => {
+      const group = groupedRiskByType[type];
+      reportTextParts.push(`【${group.type_name}站点风险分析】`);
+      
+      if (group.over_warning.length === 0 && group.offline.length === 0 && group.pending_alerts.length === 0) {
+        reportTextParts.push(`  • 运行状态：✅ 全部正常，无风险点`);
+      } else {
+        if (group.over_warning.length > 0) {
+          reportTextParts.push(`  • 🔴 超警站点（${group.over_warning.length}个）：`);
+          group.over_warning.forEach((p: any) => {
+            const isCritical = overCriticalPoints.some(c => c.name === p.name);
+            reportTextParts.push(`    - ${p.name}：当前最高${p.max_level}米（${isCritical ? '超保证水位' : '超警戒水位'}${p.threshold}米）`);
+          });
+        }
+        if (group.offline.length > 0) {
+          reportTextParts.push(`  • ⚠️ 离线设备（${group.offline.length}个）：`);
+          group.offline.forEach((p: any) => {
+            reportTextParts.push(`    - ${p.name}：最后上报 ${p.last_report_time}`);
+          });
+        }
+        if (group.pending_alerts.length > 0) {
+          reportTextParts.push(`  • ⏳ 待处理告警（${group.pending_alerts.length}条）：`);
+          group.pending_alerts.forEach((a: any) => {
+            const owner = a.assigned_to || a.confirmed_by || '未分配';
+            reportTextParts.push(`    - [${alertLevelLabels[a.alert_level]}] ${a.point_name} - ${a.title}`);
+            reportTextParts.push(`      状态：${statusLabels[a.status]}，负责人：${owner}`);
+          });
+        }
+      }
+      reportTextParts.push('');
+    });
+
+    if (pendingAlertsDetail.length > 0) {
+      reportTextParts.push(`【未闭环告警清单】`);
+      pendingAlertsDetail.forEach((a: any, i: number) => {
+        const owner = a.assigned_to || a.confirmed_by || '待分配负责人';
+        reportTextParts.push(`  ${i + 1}. [${alertLevelLabels[a.alert_level]}] ${a.point_name}`);
+        reportTextParts.push(`     类型：${alertTypeLabels[a.alert_type] || a.alert_type}`);
+        reportTextParts.push(`     标题：${a.title}`);
+        reportTextParts.push(`     状态：${statusLabels[a.status]}`);
+        reportTextParts.push(`     负责人：${owner}`);
+        reportTextParts.push(`     创建时间：${a.created_at}`);
+        reportTextParts.push('');
+      });
+    } else {
+      reportTextParts.push(`【未闭环告警清单】✅ 今日无待处理告警`);
+      reportTextParts.push('');
+    }
+
+    reportTextParts.push(`【明日工作建议】`);
+    if (overCriticalPoints.length > 0) {
+      reportTextParts.push(`  • 重点关注超保证水位站点，持续做好防汛应急准备`);
+    }
+    if (offlinePoints.length > 0) {
+      reportTextParts.push(`  • 优先安排 ${offlinePoints.length} 个离线设备的现场排查和维护`);
+    }
+    if (pendingAlerts > 0) {
+      reportTextParts.push(`  • 跟进 ${pendingAlerts} 条未闭环告警的处置进度，确保及时响应`);
+    }
+    if (overCriticalPoints.length === 0 && offlinePoints.length === 0 && pendingAlerts === 0) {
+      reportTextParts.push(`  • 各站点运行良好，继续按计划开展日常巡检`);
+    }
+
+    const reportText = reportTextParts.join('\n');
+
     return success(res, {
       date: targetDate,
       summary: summary,
       summary_parts: summaryParts,
+      report_text: reportText,
+      report_text_parts: reportTextParts,
+      grouped_risks: groupedRiskByType,
+      pending_alerts_detail: pendingAlertsDetail,
       point_reports: pointReports,
       alert_statistics: alertStats,
       inspection_count: inspectionCount.cnt || 0,
@@ -781,6 +904,128 @@ export function getMonthlyReport(req: Request, res: Response, next: NextFunction
 
     const summary = summaryParts.join('。');
 
+    const pendingAlertsDetail = all<any>(`
+      SELECT a.id, a.title, a.alert_type, a.alert_level, a.status,
+             a.report_time, a.created_at,
+             mp.name as point_name, mp.code as point_code, mp.type as point_type,
+             a.confirmed_by, a.assigned_to
+      FROM alerts a
+      JOIN monitoring_points mp ON a.point_id = mp.id
+      WHERE a.status IN ('pending', 'confirmed', 'assigned')
+      ORDER BY 
+        CASE a.alert_level WHEN 'critical' THEN 1 WHEN 'warning' THEN 2 ELSE 3 END,
+        a.created_at DESC
+    `);
+
+    const alertTypeLabels: Record<string, string> = {
+      water_level: '水位超限',
+      rainfall: '雨量突增',
+      device_offline: '设备离线'
+    };
+
+    const alertLevelLabels: Record<string, string> = {
+      critical: '紧急',
+      warning: '预警'
+    };
+
+    const statusLabels: Record<string, string> = {
+      pending: '待确认',
+      confirmed: '已确认',
+      assigned: '已转派'
+    };
+
+    const groupedRiskByType: Record<string, any> = {};
+    ['river', 'reservoir', 'pumping_station'].forEach(type => {
+      groupedRiskByType[type] = {
+        type_name: typeLabels[type],
+        over_warning: [...overWarningPointsMonth, ...overCriticalPointsMonth].filter(p => p.type === type),
+        offline: offlinePoints.filter(p => p.type === type),
+        pending_alerts: pendingAlertsDetail.filter(a => a.point_type === type)
+      };
+    });
+
+    const reportTextParts: string[] = [];
+    reportTextParts.push(`┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓`);
+    reportTextParts.push(`┃      ${monthName} 智慧水利月报汇报              ┃`);
+    reportTextParts.push(`┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛`);
+    reportTextParts.push('');
+    reportTextParts.push(`【月度总体情况】`);
+    reportTextParts.push(`  • 监测站点总数：${(points as any[]).length} 个`);
+    reportTextParts.push(`  • 本月超警站点：${overWarningPointsMonth.length + overCriticalPointsMonth.length} 个（紧急${overCriticalPointsMonth.length}个，预警${overWarningPointsMonth.length}个）`);
+    if (rainSummary.total_rainfall) {
+      reportTextParts.push(`  • 本月累计降雨：${Number(rainSummary.total_rainfall).toFixed(1)} 毫米，最大日降雨 ${Number(rainSummary.max_daily_rainfall || 0).toFixed(1)} 毫米`);
+    }
+    reportTextParts.push(`  • 本月告警：${monthSummary.total_alerts || 0} 条（水位${monthSummary.water_level_alerts || 0}、雨量${monthSummary.rainfall_alerts || 0}、设备${monthSummary.device_alerts || 0}）`);
+    reportTextParts.push(`  • 闭环情况：已闭环${monthSummary.closed_alerts || 0}条，待闭环${pendingAlerts}条`);
+    reportTextParts.push(`  • 人工巡查：${inspectionSummary.total_inspections || 0} 次，覆盖 ${inspectionSummary.inspected_points || 0} 个站点`);
+    reportTextParts.push('');
+
+    ['river', 'reservoir', 'pumping_station'].forEach(type => {
+      const group = groupedRiskByType[type];
+      reportTextParts.push(`【${group.type_name}站点月度风险分析】`);
+      
+      if (group.over_warning.length === 0 && group.offline.length === 0 && group.pending_alerts.length === 0) {
+        reportTextParts.push(`  • 运行状态：✅ 本月运行良好，无异常风险点`);
+      } else {
+        if (group.over_warning.length > 0) {
+          reportTextParts.push(`  • 🔴 月度超警站点（${group.over_warning.length}个）：`);
+          group.over_warning.forEach((p: any) => {
+            const isCritical = overCriticalPointsMonth.some(c => c.name === p.name);
+            reportTextParts.push(`    - ${p.name}：月内最高${p.max_level}米（${isCritical ? '超保证水位' : '超警戒水位'}${p.threshold}米）`);
+          });
+        }
+        if (group.offline.length > 0) {
+          reportTextParts.push(`  • ⚠️ 当前离线设备（${group.offline.length}个）：`);
+          group.offline.forEach((p: any) => {
+            reportTextParts.push(`    - ${p.name}：最后上报 ${p.last_report_time}`);
+          });
+        }
+        if (group.pending_alerts.length > 0) {
+          reportTextParts.push(`  • ⏳ 未闭环告警（${group.pending_alerts.length}条）：`);
+          group.pending_alerts.forEach((a: any) => {
+            const owner = a.assigned_to || a.confirmed_by || '未分配';
+            reportTextParts.push(`    - [${alertLevelLabels[a.alert_level]}] ${a.point_name} - ${a.title}`);
+            reportTextParts.push(`      状态：${statusLabels[a.status]}，负责人：${owner}`);
+          });
+        }
+      }
+      reportTextParts.push('');
+    });
+
+    if (pendingAlertsDetail.length > 0) {
+      reportTextParts.push(`【当前未闭环告警清单】`);
+      pendingAlertsDetail.forEach((a: any, i: number) => {
+        const owner = a.assigned_to || a.confirmed_by || '待分配负责人';
+        reportTextParts.push(`  ${i + 1}. [${alertLevelLabels[a.alert_level]}] ${a.point_name}`);
+        reportTextParts.push(`     类型：${alertTypeLabels[a.alert_type] || a.alert_type}`);
+        reportTextParts.push(`     标题：${a.title}`);
+        reportTextParts.push(`     状态：${statusLabels[a.status]}`);
+        reportTextParts.push(`     负责人：${owner}`);
+        reportTextParts.push(`     创建时间：${a.created_at}`);
+        reportTextParts.push('');
+      });
+    } else {
+      reportTextParts.push(`【当前未闭环告警清单】✅ 本月无待处理告警`);
+      reportTextParts.push('');
+    }
+
+    reportTextParts.push(`【下月工作重点】`);
+    if (overCriticalPointsMonth.length > 0) {
+      reportTextParts.push(`  • 针对超保证水位站点，完善防汛应急预案和物资储备`);
+    }
+    if (offlinePoints.length > 0) {
+      reportTextParts.push(`  • 优先解决 ${offlinePoints.length} 个离线设备问题，提升在线率`);
+    }
+    if (pendingAlerts > 0) {
+      reportTextParts.push(`  • 重点跟进 ${pendingAlerts} 条未闭环告警，明确责任人和完成时限`);
+    }
+    reportTextParts.push(`  • 继续做好日常巡查，加强降雨和汛期监测预警`);
+    if (overCriticalPointsMonth.length === 0 && offlinePoints.length === 0 && pendingAlerts === 0) {
+      reportTextParts.push(`  • 本月运行良好，继续保持常态化运维管理`);
+    }
+
+    const reportText = reportTextParts.join('\n');
+
     return success(res, {
       year: targetYear,
       month: targetMonth,
@@ -789,6 +1034,10 @@ export function getMonthlyReport(req: Request, res: Response, next: NextFunction
       end_date: endDate,
       summary: summary,
       summary_parts: summaryParts,
+      report_text: reportText,
+      report_text_parts: reportTextParts,
+      grouped_risks: groupedRiskByType,
+      pending_alerts_detail: pendingAlertsDetail,
       points,
       daily_water_stats: dailyWaterStats,
       daily_alert_stats: alertStats,

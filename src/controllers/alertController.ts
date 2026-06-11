@@ -96,81 +96,75 @@ export function getAlert(req: Request, res: Response, next: NextFunction) {
 
 function buildAlertTimeline(alert: any, operations: any[]): any[] {
   const timeline: any[] = [];
+  const typeConfig: Record<string, { title: string; icon: string; getDescription?: (op: any) => string }> = {
+    create: { 
+      title: '告警生成', 
+      icon: 'alert',
+      getDescription: (op) => op.remark || alert.content
+    },
+    confirm: { 
+      title: '告警确认', 
+      icon: 'check',
+      getDescription: (op) => op.remark || `${op.operator} 已确认此告警`
+    },
+    assign: { 
+      title: '告警转派', 
+      icon: 'user',
+      getDescription: (op) => op.remark || `${op.operator} 转派了此告警`
+    },
+    progress: { 
+      title: '处理进展', 
+      icon: 'progress',
+      getDescription: (op) => op.remark
+    },
+    feedback: { 
+      title: '现场反馈', 
+      icon: 'location',
+      getDescription: (op) => op.remark
+    },
+    auto_recover: { 
+      title: '自动恢复', 
+      icon: 'refresh',
+      getDescription: (op) => op.remark
+    },
+    close: { 
+      title: '告警关闭', 
+      icon: 'close',
+      getDescription: (op) => op.remark || '告警已处理完毕'
+    }
+  };
 
   timeline.push({
+    id: `create-${alert.id}`,
     time: alert.created_at,
     type: 'create',
-    title: '告警生成',
+    title: typeConfig.create.title,
     description: alert.content,
     operator: 'system',
-    icon: 'alert'
+    icon: typeConfig.create.icon,
+    seq: 0
   });
 
-  if (alert.confirmed_at) {
+  operations.forEach((op, index) => {
+    const config = typeConfig[op.operation_type];
+    if (!config) return;
+    
     timeline.push({
-      time: alert.confirmed_at,
-      type: 'confirm',
-      title: '告警确认',
-      description: `${alert.confirmed_by} 已确认此告警`,
-      operator: alert.confirmed_by,
-      icon: 'check'
+      id: op.id,
+      time: op.created_at,
+      type: op.operation_type,
+      title: config.title,
+      description: config.getDescription ? config.getDescription(op) : op.remark || '',
+      operator: op.operator,
+      icon: config.icon,
+      seq: index + 1
     });
-  }
+  });
 
-  if (alert.assigned_at) {
-    timeline.push({
-      time: alert.assigned_at,
-      type: 'assign',
-      title: '告警转派',
-      description: `转派给 ${alert.assigned_to} 处理`,
-      operator: alert.confirmed_by,
-      icon: 'user'
-    });
-  }
-
-  for (const op of operations) {
-    if (op.operation_type === 'progress') {
-      timeline.push({
-        time: op.created_at,
-        type: 'progress',
-        title: '处理进展',
-        description: op.remark,
-        operator: op.operator,
-        icon: 'progress'
-      });
-    } else if (op.operation_type === 'feedback') {
-      timeline.push({
-        time: op.created_at,
-        type: 'feedback',
-        title: '现场反馈',
-        description: op.remark,
-        operator: op.operator,
-        icon: 'location'
-      });
-    } else if (op.operation_type === 'auto_recover') {
-      timeline.push({
-        time: op.created_at,
-        type: 'auto_recover',
-        title: '自动恢复',
-        description: op.remark,
-        operator: op.operator,
-        icon: 'refresh'
-      });
-    }
-  }
-
-  if (alert.closed_at) {
-    timeline.push({
-      time: alert.closed_at,
-      type: 'close',
-      title: '告警关闭',
-      description: alert.close_reason || '告警已处理完毕',
-      operator: alert.closed_by,
-      icon: 'close'
-    });
-  }
-
-  return timeline.sort((a, b) => new Date(a.time).getTime() - new Date(b.time).getTime());
+  return timeline.sort((a, b) => {
+    const timeDiff = new Date(a.time).getTime() - new Date(b.time).getTime();
+    return timeDiff !== 0 ? timeDiff : a.seq - b.seq;
+  });
 }
 
 export function addProgress(req: Request, res: Response, next: NextFunction) {

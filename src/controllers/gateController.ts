@@ -27,7 +27,7 @@ export function syncGateStatus(req: Request, res: Response, next: NextFunction) 
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     `, [id, point_id, gate_no, opening, status, flow_rate || null, reportTime, device_code || null]);
 
-    updateDeviceOnline(point_id);
+    updateDeviceOnline(point_id, reportTime);
 
     const record = get('SELECT * FROM gate_status_records WHERE id = ?', [id]);
     return success(res, record, '同步成功');
@@ -65,7 +65,7 @@ export function batchSyncGateStatus(req: Request, res: Response, next: NextFunct
       results.push(get('SELECT * FROM gate_status_records WHERE id = ?', [id]));
     }
 
-    updateDeviceOnline(point_id);
+    updateDeviceOnline(point_id, reportTime);
 
     return success(res, results, '批量同步成功');
   } catch (err) {

@@ -3,6 +3,7 @@ import { get, all, run } from '../database/connection';
 import { success, paginate } from '../utils/response';
 import { generateId, buildWhereClause } from '../utils/common';
 import { AppError } from '../middlewares/errorHandler';
+import { getDeviceHealth, getAllDevicesHealth } from '../services/deviceMonitor';
 
 export function getMonitoringPoints(req: Request, res: Response, next: NextFunction) {
   try {
@@ -176,6 +177,58 @@ export function getDeviceStatus(req: Request, res: Response, next: NextFunction)
     const list = all(sql, params);
     
     return success(res, list);
+  } catch (err) {
+    next(err);
+  }
+}
+
+export function getDeviceHealthStatus(req: Request, res: Response, next: NextFunction) {
+  try {
+    const { id } = req.params;
+    
+    const health = getDeviceHealth(id);
+    if (!health) {
+      throw new AppError('监测点不存在', 404, 404);
+    }
+
+    return success(res, health);
+  } catch (err) {
+    next(err);
+  }
+}
+
+export function getAllDeviceHealthStatus(req: Request, res: Response, next: NextFunction) {
+  try {
+    const { type, status } = req.query;
+    
+    let healthList = getAllDevicesHealth();
+
+    if (type) {
+      healthList = healthList.filter(h => h.point_type === type);
+    }
+    if (status === 'offline') {
+      healthList = healthList.filter(h => h.device_status === 'offline');
+    } else if (status === 'alert') {
+      healthList = healthList.filter(h => h.current_alert !== null);
+    } else if (status === 'abnormal') {
+      healthList = healthList.filter(h => h.device_status === 'offline' || h.current_alert !== null);
+    }
+
+    const stats = {
+      total: healthList.length,
+      online: healthList.filter(h => h.device_status === 'online').length,
+      offline: healthList.filter(h => h.device_status === 'offline').length,
+      with_alerts: healthList.filter(h => h.current_alert !== null).length,
+      normal: healthList.filter(h => h.device_status === 'online' && !h.current_alert).length,
+      avg_health_score: healthList.length > 0 
+        ? Math.round(healthList.reduce((sum, h) => sum + h.health_score, 0) / healthList.length)
+        : 0
+    };
+
+    return success(res, {
+      list: healthList,
+      statistics: stats
+    });
   } catch (err) {
     next(err);
   }

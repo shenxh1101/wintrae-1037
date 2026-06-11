@@ -161,6 +161,15 @@ export async function initDatabase() {
   db.run(createTablesSQL);
   saveDatabase();
 
+  const migrationSQL = `
+    ALTER TABLE monitoring_points ADD COLUMN last_recovery_time TEXT;
+  `;
+  try {
+    db.run(migrationSQL);
+    saveDatabase();
+  } catch (e) {
+  }
+
   console.log('数据库初始化完成');
 }
 

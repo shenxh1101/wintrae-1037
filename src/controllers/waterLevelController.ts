@@ -28,7 +28,7 @@ export function reportWaterLevel(req: Request, res: Response, next: NextFunction
       VALUES (?, ?, ?, ?, ?, ?)
     `, [id, point_id, water_level, flow_rate || null, reportTime, device_code || null]);
 
-    updateDeviceOnline(point_id);
+    updateDeviceOnline(point_id, reportTime);
 
     processWaterLevelAlert(point_id, water_level);
 
